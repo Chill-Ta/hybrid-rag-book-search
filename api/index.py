@@ -21,9 +21,9 @@ ALPHANUM = re.compile(r"[^a-zA-Z0-9]")
 WHITESPACE = re.compile(r"\s+")
 STEMMER = PorterStemmer()
 
+HF_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 HF_EMBED_URL = (
-    "https://router.huggingface.co/hf-inference/models/"
-    "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
+    f"https://router.huggingface.co/hf-inference/models/{HF_EMBED_MODEL}/pipeline/feature-extraction"
 )
 DEFAULT_LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://router.huggingface.co/v1")
 DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
@@ -187,6 +187,9 @@ def health():
     return {
         "status": "ok",
         "dense_configured": bool(os.getenv("HF_TOKEN")),
+        "llm_configured": bool(os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN")),
+        "embedding_model": HF_EMBED_MODEL,
+        "llm_model": DEFAULT_LLM_MODEL,
     }
 
 

@@ -11,6 +11,13 @@ const SESSION_MODEL_KEY = "hybrid-rag-llm-model";
 const SESSION_API_KEY = "hybrid-rag-llm-key";
 const SESSION_HF_KEY = "hybrid-rag-hf-token";
 
+interface ServerConfig {
+  dense_configured: boolean;
+  llm_configured: boolean;
+  embedding_model: string;
+  llm_model: string;
+}
+
 interface ResultColumnProps {
   title: string;
   subtitle: string;
@@ -74,6 +81,14 @@ export default function HomePage() {
   const [results, setResults] = useState<SearchResults | null>(null);
   const [answer, setAnswer] = useState<{ text: string; model: string } | null>(null);
 
+  // Server health & active models
+  const [serverConfig, setServerConfig] = useState<ServerConfig>({
+    dense_configured: false,
+    llm_configured: false,
+    embedding_model: "sentence-transformers/all-MiniLM-L6-v2",
+    llm_model: "meta-llama/Llama-3.1-8B-Instruct",
+  });
+
   // Optional user-supplied OpenAI-compatible LLM config (stored only in sessionStorage)
   const [showApiSettings, setShowApiSettings] = useState(false);
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
@@ -92,6 +107,21 @@ export default function HomePage() {
 
   useEffect(() => {
     let active = true;
+
+    fetch("/api/health")
+      .then((res) => res.json())
+      .then((cfg) => {
+        if (active && cfg && cfg.embedding_model) {
+          setServerConfig({
+            dense_configured: Boolean(cfg.dense_configured),
+            llm_configured: Boolean(cfg.llm_configured),
+            embedding_model: cfg.embedding_model,
+            llm_model: cfg.llm_model,
+          });
+        }
+      })
+      .catch(() => {});
+
     loadBooks()
       .then((loaded) => {
         if (!active) return;
@@ -316,6 +346,9 @@ export default function HomePage() {
 
   const hasSampleBook = books.some((b) => b.title === SAMPLE_BOOK.title);
   const hasAnyCustomKey = Boolean(llmApiKey.trim() || hfToken.trim());
+  const denseActive = serverConfig.dense_configured || Boolean(effectiveHfToken);
+  const llmActive = serverConfig.llm_configured || Boolean(llmApiKey.trim());
+  const displayedLlmModel = llmModel.trim() || serverConfig.llm_model;
 
   return (
     <main className="min-h-screen bg-slate-50 px-4 py-10 text-slate-900">
@@ -331,6 +364,24 @@ export default function HomePage() {
             <span className="font-medium text-emerald-700">Reciprocal Rank Fusion</span>{" "}
             with zero-database browser persistence.
           </p>
+
+          {/* Active Model Stack Pills */}
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-slate-700 shadow-xs">
+              <span
+                className={`h-2 w-2 rounded-full ${denseActive ? "bg-sky-500" : "bg-slate-300"}`}
+              />
+              <span className="font-medium">Embedding:</span>
+              <span className="font-mono text-slate-600">{serverConfig.embedding_model}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-slate-700 shadow-xs">
+              <span
+                className={`h-2 w-2 rounded-full ${llmActive ? "bg-emerald-500" : "bg-slate-300"}`}
+              />
+              <span className="font-medium">RAG LLM:</span>
+              <span className="font-mono text-slate-600">{displayedLlmModel}</span>
+            </span>
+          </div>
         </header>
 
         {/* Upload & Library Section */}
