@@ -26,7 +26,12 @@ HF_EMBED_URL = (
     "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
 )
 DEFAULT_LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://router.huggingface.co/v1")
-DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
+HF_FALLBACK_MODELS = [
+    "meta-llama/Llama-3.1-8B-Instruct",
+    "Qwen/Qwen2.5-72B-Instruct",
+    "meta-llama/Llama-3.2-3B-Instruct",
+]
 
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
 CHUNK_WORDS = 180
@@ -280,32 +285,48 @@ async def generate_answer(req: AnswerRequest):
     )
     user_prompt = f"Question: {req.query}\n\nPassages:\n{context_block}"
 
+    models_to_try = [model]
+    if not (req.model or "").strip() and "router.huggingface.co" in endpoint:
+        for fallback in HF_FALLBACK_MODELS:
+            if fallback not in models_to_try:
+                models_to_try.append(fallback)
+
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            endpoint,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "max_tokens": 400,
-                "temperature": 0.2,
-            },
-        )
-        if resp.status_code != 200:
-            err_preview = resp.text[:240].strip()
-            raise HTTPException(
-                status_code=502,
-                detail=f"LLM API error ({resp.status_code}) at {endpoint}: {err_preview}",
+        last_status = 502
+        last_preview = ""
+        for candidate_model in models_to_try:
+            resp = await client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": candidate_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "max_tokens": 400,
+                    "temperature": 0.2,
+                },
             )
-        payload = resp.json()
-        choices = payload.get("choices") or []
-        content = choices[0].get("message", {}).get("content", "").strip() if choices else ""
-        if not content:
-            raise HTTPException(status_code=502, detail="Empty response from LLM API.")
-        return {"answer": content, "model": model}
+            if resp.status_code == 200:
+                payload = resp.json()
+                choices = payload.get("choices") or []
+                content = (
+                    choices[0].get("message", {}).get("content", "").strip() if choices else ""
+                )
+                if not content:
+                    raise HTTPException(status_code=502, detail="Empty response from LLM API.")
+                return {"answer": content, "model": candidate_model}
+
+            last_status = resp.status_code
+            last_preview = resp.text[:240].strip()
+            if "model_not_supported" not in last_preview:
+                break
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM API error ({last_status}) at {endpoint}: {last_preview}",
+        )
