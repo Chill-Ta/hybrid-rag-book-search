@@ -3,10 +3,10 @@ import io
 import os
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel
 from pypdf import PdfReader
 
@@ -25,14 +25,37 @@ HF_EMBED_URL = (
     "https://router.huggingface.co/hf-inference/models/"
     "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
 )
-HF_CHAT_URL = "https://router.huggingface.co/v1/chat/completions"
-HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+
+PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
+    "huggingface": {
+        "url": "https://router.huggingface.co/v1/chat/completions",
+        "model": os.getenv("HF_CHAT_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
+        "env": "HF_TOKEN",
+    },
+    "gemini": {
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        "model": "gemini-2.5-flash",
+        "env": "GEMINI_API_KEY",
+    },
+    "openai": {
+        "url": "https://api.openai.com/v1/chat/completions",
+        "model": "gpt-4o-mini",
+        "env": "OPENAI_API_KEY",
+    },
+    "groq": {
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "model": "llama-3.1-8b-instant",
+        "env": "GROQ_API_KEY",
+    },
+}
 
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
 CHUNK_WORDS = 180
 CHUNK_OVERLAP = 35
 MAX_CHUNKS = 180
 EMBED_BATCH_SIZE = 32
+
+LLMProvider = Literal["huggingface", "gemini", "openai", "groq"]
 
 
 class EmbedRequest(BaseModel):
@@ -54,6 +77,9 @@ class ContextChunk(BaseModel):
 class AnswerRequest(BaseModel):
     query: str
     contexts: list[ContextChunk]
+    provider: LLMProvider = "huggingface"
+    api_key: str | None = None
+    model: str | None = None
 
 
 def tokenize_and_stem(text: str) -> list[str]:
@@ -116,9 +142,11 @@ def extract_pages(filename: str, content: bytes) -> list[tuple[int | None, str]]
     raise HTTPException(status_code=400, detail="Only .txt and .pdf files are supported.")
 
 
-async def fetch_embeddings(texts: list[str]) -> tuple[list[list[float]] | None, str | None]:
+async def fetch_embeddings(
+    texts: list[str], hf_token_override: str | None = None
+) -> tuple[list[list[float]] | None, str | None]:
     """Fetch 384d embeddings from HuggingFace in batches. Returns (embeddings, warning)."""
-    hf_token = os.getenv("HF_TOKEN")
+    hf_token = (hf_token_override or "").strip() or os.getenv("HF_TOKEN")
     if not hf_token:
         return None, "HF_TOKEN not set — running in Sparse TF-IDF mode."
 
@@ -134,7 +162,6 @@ async def fetch_embeddings(texts: list[str]) -> tuple[list[list[float]] | None, 
             data = resp.json()
             if not isinstance(data, list) or not data:
                 return None, "Unexpected embedding API response — using Sparse mode."
-            # Handle single-item 1D vector vs batch 2D list
             if isinstance(data[0], (int, float)):
                 all_vectors.append([round(float(x), 5) for x in data])
             else:
@@ -146,13 +173,17 @@ async def fetch_embeddings(texts: list[str]) -> tuple[list[list[float]] | None, 
     return all_vectors, None
 
 
-async def build_book_payload(title: str, pages: list[tuple[int | None, str]]) -> dict[str, Any]:
+async def build_book_payload(
+    title: str,
+    pages: list[tuple[int | None, str]],
+    hf_token_override: str | None = None,
+) -> dict[str, Any]:
     chunks = chunk_pages(pages)
     if not chunks:
         raise HTTPException(status_code=400, detail="Could not extract enough text from this book.")
 
     total_words = sum(len(text.split()) for _, text in pages)
-    vectors, warning = await fetch_embeddings([c["text"] for c in chunks])
+    vectors, warning = await fetch_embeddings([c["text"] for c in chunks], hf_token_override)
 
     for idx, chunk in enumerate(chunks):
         chunk["embedding"] = vectors[idx] if vectors else None
@@ -178,7 +209,10 @@ def health():
 
 
 @app.post("/api/ingest")
-async def ingest_file(file: UploadFile = File(...)):
+async def ingest_file(
+    file: UploadFile = File(...),
+    x_hf_token: str | None = Header(default=None),
+):
     filename = file.filename or "untitled.txt"
     content = await file.read()
     if len(content) > MAX_FILE_BYTES:
@@ -186,24 +220,32 @@ async def ingest_file(file: UploadFile = File(...)):
 
     pages = extract_pages(filename, content)
     title = re.sub(r"\.(txt|pdf)$", "", filename, flags=re.IGNORECASE).strip() or "Untitled Book"
-    return await build_book_payload(title, pages)
+    return await build_book_payload(title, pages, x_hf_token)
 
 
 @app.post("/api/ingest-text")
-async def ingest_text(req: IngestTextRequest):
+async def ingest_text(
+    req: IngestTextRequest,
+    x_hf_token: str | None = Header(default=None),
+):
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Book text cannot be empty.")
-    return await build_book_payload(req.title.strip() or "Sample Book", [(None, req.text)])
+    return await build_book_payload(
+        req.title.strip() or "Sample Book", [(None, req.text)], x_hf_token
+    )
 
 
 @app.post("/api/embed")
-async def embed_query(req: EmbedRequest):
+async def embed_query(
+    req: EmbedRequest,
+    x_hf_token: str | None = Header(default=None),
+):
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
     tokens = tokenize_and_stem(query)
-    vectors, warning = await fetch_embeddings([query])
+    vectors, warning = await fetch_embeddings([query], x_hf_token)
     return {
         "query": query,
         "tokens": tokens,
@@ -215,49 +257,74 @@ async def embed_query(req: EmbedRequest):
 
 @app.post("/api/answer")
 async def generate_answer(req: AnswerRequest):
-    hf_token = os.getenv("HF_TOKEN")
-    if not hf_token:
-        raise HTTPException(
-            status_code=400,
-            detail="HF_TOKEN is not configured on the server for LLM answer generation.",
-        )
     if not req.contexts:
         raise HTTPException(status_code=400, detail="No retrieved chunks provided.")
 
+    cfg = PROVIDER_DEFAULTS[req.provider]
+    api_key = (req.api_key or "").strip() or os.getenv(cfg["env"])
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing API key for {req.provider}. Enter your API key in API Settings or set {cfg['env']} on the server.",
+        )
+
+    model = (req.model or "").strip() or cfg["model"]
     context_block = "\n\n".join(
         f"[{i}] ({c.book_title}, Chunk #{c.chunk_index}"
         + (f", p.{c.page}" if c.page else "")
         + f")\n{c.text}"
         for i, c in enumerate(req.contexts, start=1)
     )
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a concise literary RAG assistant. Answer the user's question using ONLY "
-                "the provided book passages. Cite sources inline like [1], [2]. "
-                "If the passages do not contain the answer, say so clearly."
-            ),
-        },
-        {
-            "role": "user",
-            "content": f"Question: {req.query}\n\nPassages:\n{context_block}",
-        },
-    ]
+    system_prompt = (
+        "You are a concise literary RAG assistant. Answer the user's question using ONLY "
+        "the provided book passages. Cite sources inline like [1], [2]. "
+        "If the passages do not contain the answer, say so clearly."
+    )
+    user_prompt = f"Question: {req.query}\n\nPassages:\n{context_block}"
 
     async with httpx.AsyncClient(timeout=30.0) as client:
+        if req.provider == "gemini":
+            url = cfg["url"].format(model=model)
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json={
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400},
+                },
+            )
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=502, detail=f"Gemini API error ({resp.status_code}). Check your API key."
+                )
+            payload = resp.json()
+            candidates = payload.get("candidates") or []
+            parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
+            answer = "".join(p.get("text", "") for p in parts).strip()
+            if not answer:
+                raise HTTPException(status_code=502, detail="Empty response from Gemini API.")
+            return {"answer": answer, "model": f"gemini/{model}"}
+
+        # OpenAI-compatible providers: huggingface, openai, groq
         resp = await client.post(
-            HF_CHAT_URL,
-            headers={"Authorization": f"Bearer {hf_token}"},
+            cfg["url"],
+            headers={"Authorization": f"Bearer {api_key}"},
             json={
-                "model": HF_CHAT_MODEL,
-                "messages": messages,
-                "max_tokens": 350,
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "max_tokens": 400,
                 "temperature": 0.2,
             },
         )
         if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"LLM API error ({resp.status_code}).")
+            raise HTTPException(
+                status_code=502,
+                detail=f"{req.provider.title()} API error ({resp.status_code}). Check your API key.",
+            )
         payload = resp.json()
         answer = payload["choices"][0]["message"]["content"].strip()
-        return {"answer": answer, "model": HF_CHAT_MODEL}
+        return {"answer": answer, "model": f"{req.provider}/{model}"}

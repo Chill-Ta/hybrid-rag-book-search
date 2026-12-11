@@ -6,6 +6,39 @@ import { SAMPLE_BOOK } from "@/lib/sample-books";
 import { deleteBook, loadBooks, saveBook } from "@/lib/storage";
 import type { IndexedBook, SearchHit, SearchResults } from "@/lib/types";
 
+type LLMProvider = "huggingface" | "gemini" | "openai" | "groq";
+
+const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string; placeholder: string; model: string }> = [
+  {
+    id: "huggingface",
+    label: "Hugging Face",
+    placeholder: "hf_xxxxxxxxxxxxxxxxxxxxxxxxx",
+    model: "Qwen/Qwen2.5-7B-Instruct",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    placeholder: "AIzaSyxxxxxxxxxxxxxxxxxxxxxxx",
+    model: "gemini-2.5-flash",
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    placeholder: "sk-xxxxxxxxxxxxxxxxxxxxxxxxx",
+    model: "gpt-4o-mini",
+  },
+  {
+    id: "groq",
+    label: "Groq",
+    placeholder: "gsk_xxxxxxxxxxxxxxxxxxxxxxxx",
+    model: "llama-3.1-8b-instant",
+  },
+];
+
+const SESSION_PROVIDER_KEY = "hybrid-rag-llm-provider";
+const SESSION_API_KEY = "hybrid-rag-llm-key";
+const SESSION_HF_KEY = "hybrid-rag-hf-token";
+
 interface ResultColumnProps {
   title: string;
   subtitle: string;
@@ -69,6 +102,13 @@ export default function HomePage() {
   const [results, setResults] = useState<SearchResults | null>(null);
   const [answer, setAnswer] = useState<{ text: string; model: string } | null>(null);
 
+  // Optional user-supplied API keys (stored only in sessionStorage)
+  const [showApiSettings, setShowApiSettings] = useState(false);
+  const [llmProvider, setLlmProvider] = useState<LLMProvider>("huggingface");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [hfToken, setHfToken] = useState("");
+  const [showKeyText, setShowKeyText] = useState(false);
+
   const [uploading, setUploading] = useState(false);
   const [searching, setSearching] = useState(false);
   const [answering, setAnswering] = useState(false);
@@ -81,13 +121,56 @@ export default function HomePage() {
     let active = true;
     loadBooks()
       .then((loaded) => {
-        if (active) setBooks(loaded);
+        if (!active) return;
+        setBooks(loaded);
+        try {
+          const savedProvider = sessionStorage.getItem(SESSION_PROVIDER_KEY) as LLMProvider | null;
+          const savedKey = sessionStorage.getItem(SESSION_API_KEY);
+          const savedHf = sessionStorage.getItem(SESSION_HF_KEY);
+          if (savedProvider && PROVIDER_OPTIONS.some((p) => p.id === savedProvider)) {
+            setLlmProvider(savedProvider);
+          }
+          if (savedKey) setLlmApiKey(savedKey);
+          if (savedHf) setHfToken(savedHf);
+        } catch {
+          // Ignore storage access errors
+        }
       })
       .catch(() => {});
+
     return () => {
       active = false;
     };
   }, []);
+
+  const effectiveHfToken = llmProvider === "huggingface" ? llmApiKey.trim() : hfToken.trim();
+
+  const buildHfHeaders = useCallback((): Record<string, string> => {
+    return effectiveHfToken ? { "X-HF-Token": effectiveHfToken } : {};
+  }, [effectiveHfToken]);
+
+  const updateProvider = (next: LLMProvider) => {
+    setLlmProvider(next);
+    try {
+      sessionStorage.setItem(SESSION_PROVIDER_KEY, next);
+    } catch {}
+  };
+
+  const updateLlmKey = (value: string) => {
+    setLlmApiKey(value);
+    try {
+      if (value) sessionStorage.setItem(SESSION_API_KEY, value);
+      else sessionStorage.removeItem(SESSION_API_KEY);
+    } catch {}
+  };
+
+  const updateHfToken = (value: string) => {
+    setHfToken(value);
+    try {
+      if (value) sessionStorage.setItem(SESSION_HF_KEY, value);
+      else sessionStorage.removeItem(SESSION_HF_KEY);
+    } catch {}
+  };
 
   const activeBooks =
     selectedBookId === "all"
@@ -103,7 +186,11 @@ export default function HomePage() {
     try {
       const formData = new FormData();
       formData.append("file", file);
-      const res = await fetch("/api/ingest", { method: "POST", body: formData });
+      const res = await fetch("/api/ingest", {
+        method: "POST",
+        headers: buildHfHeaders(),
+        body: formData,
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Failed to index book.");
 
@@ -139,7 +226,10 @@ export default function HomePage() {
     try {
       const res = await fetch("/api/ingest-text", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...buildHfHeaders(),
+        },
         body: JSON.stringify({
           title: SAMPLE_BOOK.title,
           text: SAMPLE_BOOK.text,
@@ -185,13 +275,17 @@ export default function HomePage() {
       try {
         const res = await fetch("/api/embed", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...buildHfHeaders(),
+          },
           body: JSON.stringify({ query: trimmed }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Search failed.");
 
         if (data.warning) setStatusNote(data.warning);
+        else setStatusNote(null);
 
         const searchResults = runHybridSearch(
           activeBooks,
@@ -207,7 +301,7 @@ export default function HomePage() {
         setSearching(false);
       }
     },
-    [activeBooks]
+    [activeBooks, buildHfHeaders]
   );
 
   const handleGenerateAnswer = async () => {
@@ -220,6 +314,8 @@ export default function HomePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: results.query,
+          provider: llmProvider,
+          api_key: llmApiKey.trim() || null,
           contexts: results.hybrid.map((h) => ({
             book_title: h.book_title,
             chunk_index: h.chunk_index,
@@ -239,6 +335,9 @@ export default function HomePage() {
   };
 
   const hasSampleBook = books.some((b) => b.title === SAMPLE_BOOK.title);
+  const currentProviderMeta =
+    PROVIDER_OPTIONS.find((p) => p.id === llmProvider) ?? PROVIDER_OPTIONS[0];
+  const hasAnyCustomKey = Boolean(llmApiKey.trim() || hfToken.trim());
 
   return (
     <main className="min-h-screen bg-slate-50 px-4 py-10 text-slate-900">
@@ -293,8 +392,115 @@ export default function HomePage() {
               >
                 Load Demo Book
               </button>
+              <button
+                type="button"
+                onClick={() => setShowApiSettings((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    hasAnyCustomKey ? "bg-emerald-500" : "bg-slate-300"
+                  }`}
+                />
+                LLM API Key
+              </button>
             </div>
           </div>
+
+          {/* Collapsible Optional LLM / HF API Key Panel */}
+          {showApiSettings && (
+            <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-800">
+                    Optional API Key Configuration
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Bring your own key for Grounded RAG answers (and Dense embeddings). Stored only in browser sessionStorage.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowKeyText((prev) => !prev)}
+                  className="text-[11px] font-medium text-indigo-600 hover:underline"
+                >
+                  {showKeyText ? "Hide keys" : "Show keys"}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    LLM Provider
+                  </label>
+                  <select
+                    value={llmProvider}
+                    onChange={(e) => updateProvider(e.target.value as LLMProvider)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  >
+                    {PROVIDER_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label} ({opt.model})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {currentProviderMeta.label} API Key
+                    {llmProvider === "huggingface" && " (used for both Dense 384d & LLM)"}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type={showKeyText ? "text" : "password"}
+                      value={llmApiKey}
+                      onChange={(e) => updateLlmKey(e.target.value)}
+                      placeholder={currentProviderMeta.placeholder}
+                      autoComplete="off"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                    />
+                    {llmApiKey && (
+                      <button
+                        type="button"
+                        onClick={() => updateLlmKey("")}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-100"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {llmProvider !== "huggingface" && (
+                <div className="mt-3">
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    Hugging Face Token (Optional — for Dense 384d Embeddings)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type={showKeyText ? "text" : "password"}
+                      value={hfToken}
+                      onChange={(e) => updateHfToken(e.target.value)}
+                      placeholder="hf_xxxxxxxxxxxxxxxxxxxxxxxxx (leave blank to use server HF_TOKEN or Sparse mode)"
+                      autoComplete="off"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                    />
+                    {hfToken && (
+                      <button
+                        type="button"
+                        onClick={() => updateHfToken("")}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-100"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {books.length > 0 && (
             <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
@@ -429,7 +635,9 @@ export default function HomePage() {
                 onClick={handleGenerateAnswer}
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
               >
-                {answering ? "Generating RAG Answer..." : "Generate RAG Answer from Top-5 RRF"}
+                {answering
+                  ? "Generating RAG Answer..."
+                  : `Generate RAG Answer (${currentProviderMeta.label})`}
               </button>
             </div>
 
@@ -459,7 +667,7 @@ export default function HomePage() {
                 subtitle="all-MiniLM-L6-v2 (384d Cosine)"
                 badgeColor="bg-sky-100 text-sky-800"
                 hits={results.dense}
-                emptyMessage="Set HF_TOKEN on the server to enable Dense 384d embeddings."
+                emptyMessage="Add a Hugging Face token in LLM API Key (or set HF_TOKEN on the server) to enable Dense 384d embeddings."
               />
               <ResultColumn
                 title="Hybrid Fusion (RRF)"
