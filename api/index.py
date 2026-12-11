@@ -133,7 +133,7 @@ async def fetch_embeddings(
     """Fetch 384d embeddings from Google AI Studio (Gemini) in batches."""
     api_key = (gemini_key_override or "").strip() or os.getenv("GEMINI_API_KEY")
     if not api_key:
-        return None, "GEMINI_API_KEY not set — running in Sparse TF-IDF mode."
+        return None, "API KEY not set — running in Sparse TF-IDF mode."
 
     headers = {
         "x-goog-api-key": api_key,
@@ -302,7 +302,7 @@ async def generate_answer(req: AnswerRequest):
     if not api_key:
         raise HTTPException(
             status_code=400,
-            detail="Missing API key. Enter your Google AI Studio key in API Key Settings or set GEMINI_API_KEY on Vercel.",
+            detail="Missing API key",
         )
 
     inferred_url, inferred_model = infer_llm_defaults(api_key)
