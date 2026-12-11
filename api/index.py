@@ -232,25 +232,40 @@ async def embed_query(
     }
 
 
+def infer_llm_defaults(api_key: str) -> tuple[str, str]:
+    """Auto-detect default OpenAI-compatible base_url & model from common API key prefixes."""
+    if api_key.startswith("AIza"):
+        return "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"
+    if api_key.startswith("sk-or-"):
+        return "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"
+    if api_key.startswith("gsk_"):
+        return "https://api.groq.com/openai/v1", "llama-3.1-8b-instant"
+    if api_key.startswith("sk-"):
+        return "https://api.openai.com/v1", "gpt-4o-mini"
+    return DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL
+
+
 @app.post("/api/answer")
 async def generate_answer(req: AnswerRequest):
     if not req.contexts:
         raise HTTPException(status_code=400, detail="No retrieved chunks provided.")
 
-    base_url = ((req.base_url or "").strip() or DEFAULT_LLM_BASE_URL).rstrip("/")
-    if not (base_url.startswith("https://") or base_url.startswith("http://")):
-        raise HTTPException(status_code=400, detail="Base URL must start with http:// or https://")
-
-    endpoint = (
-        base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-    )
-    model = (req.model or "").strip() or DEFAULT_LLM_MODEL
     api_key = (req.api_key or "").strip() or os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN")
     if not api_key:
         raise HTTPException(
             status_code=400,
             detail="Missing LLM API key. Enter your API key in LLM API Settings or configure LLM_API_KEY / HF_TOKEN on the server.",
         )
+
+    inferred_url, inferred_model = infer_llm_defaults(api_key)
+    base_url = ((req.base_url or "").strip() or inferred_url).rstrip("/")
+    if not (base_url.startswith("https://") or base_url.startswith("http://")):
+        raise HTTPException(status_code=400, detail="Base URL must start with http:// or https://")
+
+    endpoint = (
+        base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    )
+    model = (req.model or "").strip() or inferred_model
 
     context_block = "\n\n".join(
         f"[{i}] ({c.book_title}, Chunk #{c.chunk_index}"
@@ -283,9 +298,10 @@ async def generate_answer(req: AnswerRequest):
             },
         )
         if resp.status_code != 200:
+            err_preview = resp.text[:240].strip()
             raise HTTPException(
                 status_code=502,
-                detail=f"LLM API error ({resp.status_code}). Check your Base URL, Model, and API Key.",
+                detail=f"LLM API error ({resp.status_code}) at {endpoint}: {err_preview}",
             )
         payload = resp.json()
         choices = payload.get("choices") or []
