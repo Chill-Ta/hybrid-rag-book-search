@@ -21,23 +21,22 @@ ALPHANUM = re.compile(r"[^a-zA-Z0-9]")
 WHITESPACE = re.compile(r"\s+")
 STEMMER = PorterStemmer()
 
-HF_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-HF_EMBED_URL = (
-    f"https://router.huggingface.co/hf-inference/models/{HF_EMBED_MODEL}/pipeline/feature-extraction"
+GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
+GEMINI_EMBED_DIM = 384
+GEMINI_BATCH_EMBED_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_EMBED_MODEL}:batchEmbedContents"
 )
-DEFAULT_LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://router.huggingface.co/v1")
-DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
-HF_FALLBACK_MODELS = [
-    "meta-llama/Llama-3.1-8B-Instruct",
-    "Qwen/Qwen2.5-72B-Instruct",
-    "meta-llama/Llama-3.2-3B-Instruct",
-]
+
+DEFAULT_LLM_BASE_URL = os.getenv(
+    "LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"
+)
+DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
 
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
 CHUNK_WORDS = 180
 CHUNK_OVERLAP = 35
 MAX_CHUNKS = 180
-EMBED_BATCH_SIZE = 32
+EMBED_BATCH_SIZE = 50
 
 
 class EmbedRequest(BaseModel):
@@ -125,30 +124,46 @@ def extract_pages(filename: str, content: bytes) -> list[tuple[int | None, str]]
 
 
 async def fetch_embeddings(
-    texts: list[str], hf_token_override: str | None = None
+    texts: list[str], gemini_key_override: str | None = None
 ) -> tuple[list[list[float]] | None, str | None]:
-    """Fetch 384d embeddings from HuggingFace in batches. Returns (embeddings, warning)."""
-    hf_token = (hf_token_override or "").strip() or os.getenv("HF_TOKEN")
-    if not hf_token:
-        return None, "HF_TOKEN not set — running in Sparse TF-IDF mode."
+    """Fetch 384d embeddings from Google AI Studio (Gemini) in batches."""
+    api_key = (gemini_key_override or "").strip() or os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return None, "GEMINI_API_KEY not set — running in Sparse TF-IDF mode."
 
-    headers = {"Authorization": f"Bearer {hf_token}"}
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
     all_vectors: list[list[float]] = []
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i in range(0, len(texts), EMBED_BATCH_SIZE):
             batch = texts[i : i + EMBED_BATCH_SIZE]
-            resp = await client.post(HF_EMBED_URL, headers=headers, json={"inputs": batch})
+            requests_payload = [
+                {
+                    "model": f"models/{GEMINI_EMBED_MODEL}",
+                    "content": {"parts": [{"text": text}]},
+                    "outputDimensionality": GEMINI_EMBED_DIM,
+                }
+                for text in batch
+            ]
+            resp = await client.post(
+                GEMINI_BATCH_EMBED_URL,
+                headers=headers,
+                json={"requests": requests_payload},
+            )
             if resp.status_code != 200:
-                return None, f"Embedding API unavailable ({resp.status_code}) — using Sparse mode."
+                return (
+                    None,
+                    f"Gemini Embedding API error ({resp.status_code}) — using Sparse mode.",
+                )
             data = resp.json()
-            if not isinstance(data, list) or not data:
-                return None, "Unexpected embedding API response — using Sparse mode."
-            if isinstance(data[0], (int, float)):
-                all_vectors.append([round(float(x), 5) for x in data])
-            else:
-                for vec in data:
-                    all_vectors.append([round(float(x), 5) for x in vec])
+            embeddings = data.get("embeddings") or []
+            if len(embeddings) != len(batch):
+                return None, "Unexpected Gemini embedding response — using Sparse mode."
+            for item in embeddings:
+                all_vectors.append([round(float(x), 5) for x in item.get("values", [])])
             if i + EMBED_BATCH_SIZE < len(texts):
                 await asyncio.sleep(0.05)
 
@@ -158,14 +173,14 @@ async def fetch_embeddings(
 async def build_book_payload(
     title: str,
     pages: list[tuple[int | None, str]],
-    hf_token_override: str | None = None,
+    gemini_key_override: str | None = None,
 ) -> dict[str, Any]:
     chunks = chunk_pages(pages)
     if not chunks:
         raise HTTPException(status_code=400, detail="Could not extract enough text from this book.")
 
     total_words = sum(len(text.split()) for _, text in pages)
-    vectors, warning = await fetch_embeddings([c["text"] for c in chunks], hf_token_override)
+    vectors, warning = await fetch_embeddings([c["text"] for c in chunks], gemini_key_override)
 
     for idx, chunk in enumerate(chunks):
         chunk["embedding"] = vectors[idx] if vectors else None
@@ -186,9 +201,9 @@ async def build_book_payload(
 def health():
     return {
         "status": "ok",
-        "dense_configured": bool(os.getenv("HF_TOKEN")),
-        "llm_configured": bool(os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN")),
-        "embedding_model": HF_EMBED_MODEL,
+        "dense_configured": bool(os.getenv("GEMINI_API_KEY")),
+        "llm_configured": bool(os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY")),
+        "embedding_model": GEMINI_EMBED_MODEL,
         "llm_model": DEFAULT_LLM_MODEL,
     }
 
@@ -196,7 +211,7 @@ def health():
 @app.post("/api/ingest")
 async def ingest_file(
     file: UploadFile = File(...),
-    x_hf_token: str | None = Header(default=None),
+    x_gemini_key: str | None = Header(default=None),
 ):
     filename = file.filename or "untitled.txt"
     content = await file.read()
@@ -205,32 +220,32 @@ async def ingest_file(
 
     pages = extract_pages(filename, content)
     title = re.sub(r"\.(txt|pdf)$", "", filename, flags=re.IGNORECASE).strip() or "Untitled Book"
-    return await build_book_payload(title, pages, x_hf_token)
+    return await build_book_payload(title, pages, x_gemini_key)
 
 
 @app.post("/api/ingest-text")
 async def ingest_text(
     req: IngestTextRequest,
-    x_hf_token: str | None = Header(default=None),
+    x_gemini_key: str | None = Header(default=None),
 ):
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Book text cannot be empty.")
     return await build_book_payload(
-        req.title.strip() or "Sample Book", [(None, req.text)], x_hf_token
+        req.title.strip() or "Sample Book", [(None, req.text)], x_gemini_key
     )
 
 
 @app.post("/api/embed")
 async def embed_query(
     req: EmbedRequest,
-    x_hf_token: str | None = Header(default=None),
+    x_gemini_key: str | None = Header(default=None),
 ):
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
     tokens = tokenize_and_stem(query)
-    vectors, warning = await fetch_embeddings([query], x_hf_token)
+    vectors, warning = await fetch_embeddings([query], x_gemini_key)
     return {
         "query": query,
         "tokens": tokens,
@@ -250,6 +265,8 @@ def infer_llm_defaults(api_key: str) -> tuple[str, str]:
         return "https://api.groq.com/openai/v1", "llama-3.1-8b-instant"
     if api_key.startswith("sk-"):
         return "https://api.openai.com/v1", "gpt-4o-mini"
+    if api_key.startswith("hf_"):
+        return "https://router.huggingface.co/v1", "meta-llama/Llama-3.1-8B-Instruct"
     return DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL
 
 
@@ -258,11 +275,15 @@ async def generate_answer(req: AnswerRequest):
     if not req.contexts:
         raise HTTPException(status_code=400, detail="No retrieved chunks provided.")
 
-    api_key = (req.api_key or "").strip() or os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN")
+    api_key = (
+        (req.api_key or "").strip()
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("LLM_API_KEY")
+    )
     if not api_key:
         raise HTTPException(
             status_code=400,
-            detail="Missing LLM API key. Enter your API key in LLM API Settings or configure LLM_API_KEY / HF_TOKEN on the server.",
+            detail="Missing API key. Enter your Google AI Studio key in API Key Settings or set GEMINI_API_KEY on Vercel.",
         )
 
     inferred_url, inferred_model = infer_llm_defaults(api_key)
@@ -288,48 +309,32 @@ async def generate_answer(req: AnswerRequest):
     )
     user_prompt = f"Question: {req.query}\n\nPassages:\n{context_block}"
 
-    models_to_try = [model]
-    if not (req.model or "").strip() and "router.huggingface.co" in endpoint:
-        for fallback in HF_FALLBACK_MODELS:
-            if fallback not in models_to_try:
-                models_to_try.append(fallback)
-
     async with httpx.AsyncClient(timeout=30.0) as client:
-        last_status = 502
-        last_preview = ""
-        for candidate_model in models_to_try:
-            resp = await client.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": candidate_model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": 400,
-                    "temperature": 0.2,
-                },
-            )
-            if resp.status_code == 200:
-                payload = resp.json()
-                choices = payload.get("choices") or []
-                content = (
-                    choices[0].get("message", {}).get("content", "").strip() if choices else ""
-                )
-                if not content:
-                    raise HTTPException(status_code=502, detail="Empty response from LLM API.")
-                return {"answer": content, "model": candidate_model}
-
-            last_status = resp.status_code
-            last_preview = resp.text[:240].strip()
-            if "model_not_supported" not in last_preview:
-                break
-
-        raise HTTPException(
-            status_code=502,
-            detail=f"LLM API error ({last_status}) at {endpoint}: {last_preview}",
+        resp = await client.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "max_tokens": 400,
+                "temperature": 0.2,
+            },
         )
+        if resp.status_code != 200:
+            err_preview = resp.text[:240].strip()
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM API error ({resp.status_code}) at {endpoint}: {err_preview}",
+            )
+        payload = resp.json()
+        choices = payload.get("choices") or []
+        content = choices[0].get("message", {}).get("content", "").strip() if choices else ""
+        if not content:
+            raise HTTPException(status_code=502, detail="Empty response from LLM API.")
+        return {"answer": content, "model": model}

@@ -32,8 +32,9 @@ hybrid-rag-search/
 
 Set in `.env.local` (for local dev) or Vercel Project Settings:
 
-- `HF_TOKEN` *(optional for Sparse-only; required for Dense 384d embeddings & LLM RAG answers)* — HuggingFace Inference API token.
-- `HF_CHAT_MODEL` *(optional)* — Defaults to `Qwen/Qwen2.5-7B-Instruct`.
+- `GEMINI_API_KEY` *(optional for Sparse-only; required for Dense 384d embeddings & Gemini RAG answers)* — Google AI Studio API key (`AIza...`).
+- `GEMINI_EMBED_MODEL` *(optional)* — Defaults to `gemini-embedding-001` (384d).
+- `LLM_MODEL` *(optional)* — Defaults to `gemini-2.5-flash`.
 
 ## Local Development
 
@@ -52,5 +53,5 @@ npm run dev
 
 1. Push this repository to GitHub.
 2. Import the repository on [Vercel](https://vercel.com/new).
-3. Add `HF_TOKEN` in **Settings → Environment Variables**.
+3. Add `GEMINI_API_KEY` in **Settings → Environment Variables**.
 4. Deploy — `/api/*` automatically routes to `api/index.py` via `vercel.json`.

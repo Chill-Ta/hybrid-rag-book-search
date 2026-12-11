@@ -9,7 +9,6 @@ import type { IndexedBook, SearchHit, SearchResults } from "@/lib/types";
 const SESSION_BASE_URL_KEY = "hybrid-rag-llm-base-url";
 const SESSION_MODEL_KEY = "hybrid-rag-llm-model";
 const SESSION_API_KEY = "hybrid-rag-llm-key";
-const SESSION_HF_KEY = "hybrid-rag-hf-token";
 
 interface ServerConfig {
   dense_configured: boolean;
@@ -85,16 +84,15 @@ export default function HomePage() {
   const [serverConfig, setServerConfig] = useState<ServerConfig>({
     dense_configured: false,
     llm_configured: false,
-    embedding_model: "sentence-transformers/all-MiniLM-L6-v2",
-    llm_model: "meta-llama/Llama-3.1-8B-Instruct",
+    embedding_model: "gemini-embedding-001",
+    llm_model: "gemini-2.5-flash",
   });
 
-  // Optional user-supplied OpenAI-compatible LLM config (stored only in sessionStorage)
+  // Optional user-supplied API key / custom OpenAI-compatible config (sessionStorage only)
   const [showApiSettings, setShowApiSettings] = useState(false);
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
-  const [hfToken, setHfToken] = useState("");
   const [showKeyText, setShowKeyText] = useState(false);
 
   const [uploading, setUploading] = useState(false);
@@ -130,11 +128,9 @@ export default function HomePage() {
           const savedBaseUrl = sessionStorage.getItem(SESSION_BASE_URL_KEY);
           const savedModel = sessionStorage.getItem(SESSION_MODEL_KEY);
           const savedKey = sessionStorage.getItem(SESSION_API_KEY);
-          const savedHf = sessionStorage.getItem(SESSION_HF_KEY);
           if (savedBaseUrl) setLlmBaseUrl(savedBaseUrl);
           if (savedModel) setLlmModel(savedModel);
           if (savedKey) setLlmApiKey(savedKey);
-          if (savedHf) setHfToken(savedHf);
         } catch {
           // Ignore storage access errors
         }
@@ -146,13 +142,11 @@ export default function HomePage() {
     };
   }, []);
 
-  const effectiveHfToken =
-    hfToken.trim() ||
-    (llmApiKey.trim().startsWith("hf_") ? llmApiKey.trim() : "");
+  const effectiveGeminiKey = llmApiKey.trim().startsWith("AIza") ? llmApiKey.trim() : "";
 
-  const buildHfHeaders = useCallback((): Record<string, string> => {
-    return effectiveHfToken ? { "X-HF-Token": effectiveHfToken } : {};
-  }, [effectiveHfToken]);
+  const buildGeminiHeaders = useCallback((): Record<string, string> => {
+    return effectiveGeminiKey ? { "X-Gemini-Key": effectiveGeminiKey } : {};
+  }, [effectiveGeminiKey]);
 
   const persistSession = (key: string, value: string) => {
     try {
@@ -176,11 +170,6 @@ export default function HomePage() {
     persistSession(SESSION_API_KEY, value);
   };
 
-  const updateHfToken = (value: string) => {
-    setHfToken(value);
-    persistSession(SESSION_HF_KEY, value);
-  };
-
   const activeBooks =
     selectedBookId === "all"
       ? books
@@ -197,7 +186,7 @@ export default function HomePage() {
       formData.append("file", file);
       const res = await fetch("/api/ingest", {
         method: "POST",
-        headers: buildHfHeaders(),
+        headers: buildGeminiHeaders(),
         body: formData,
       });
       const data = await res.json();
@@ -237,7 +226,7 @@ export default function HomePage() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...buildHfHeaders(),
+          ...buildGeminiHeaders(),
         },
         body: JSON.stringify({
           title: SAMPLE_BOOK.title,
@@ -286,7 +275,7 @@ export default function HomePage() {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            ...buildHfHeaders(),
+            ...buildGeminiHeaders(),
           },
           body: JSON.stringify({ query: trimmed }),
         });
@@ -310,7 +299,7 @@ export default function HomePage() {
         setSearching(false);
       }
     },
-    [activeBooks, buildHfHeaders]
+    [activeBooks, buildGeminiHeaders]
   );
 
   const handleGenerateAnswer = async () => {
@@ -345,9 +334,9 @@ export default function HomePage() {
   };
 
   const hasSampleBook = books.some((b) => b.title === SAMPLE_BOOK.title);
-  const hasAnyCustomKey = Boolean(llmApiKey.trim() || hfToken.trim());
-  const denseActive = serverConfig.dense_configured || Boolean(effectiveHfToken);
-  const llmActive = serverConfig.llm_configured || Boolean(llmApiKey.trim());
+  const hasCustomKey = Boolean(llmApiKey.trim());
+  const denseActive = serverConfig.dense_configured || Boolean(effectiveGeminiKey);
+  const llmActive = serverConfig.llm_configured || hasCustomKey;
   const displayedLlmModel = llmModel.trim() || serverConfig.llm_model;
 
   return (
@@ -360,7 +349,7 @@ export default function HomePage() {
           <p className="mx-auto mt-2 max-w-2xl text-sm text-slate-600">
             Upload any English book (.txt or .pdf) to run chunk-level Hybrid Retrieval comparing{" "}
             <span className="font-medium text-amber-700">Sparse TF-IDF</span>,{" "}
-            <span className="font-medium text-sky-700">Dense BERT (384d)</span>, and{" "}
+            <span className="font-medium text-sky-700">Dense Gemini (384d)</span>, and{" "}
             <span className="font-medium text-emerald-700">Reciprocal Rank Fusion</span>{" "}
             with zero-database browser persistence.
           </p>
@@ -372,7 +361,7 @@ export default function HomePage() {
                 className={`h-2 w-2 rounded-full ${denseActive ? "bg-sky-500" : "bg-slate-300"}`}
               />
               <span className="font-medium">Embedding:</span>
-              <span className="font-mono text-slate-600">{serverConfig.embedding_model}</span>
+              <span className="font-mono text-slate-600">{serverConfig.embedding_model} (384d)</span>
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-slate-700 shadow-xs">
               <span
@@ -428,24 +417,24 @@ export default function HomePage() {
               >
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    hasAnyCustomKey ? "bg-emerald-500" : "bg-slate-300"
+                    hasCustomKey ? "bg-emerald-500" : "bg-slate-300"
                   }`}
                 />
-                LLM API Key
+                API Key Settings
               </button>
             </div>
           </div>
 
-          {/* Collapsible Optional LLM / HF API Key Panel */}
+          {/* Collapsible Optional API Key Panel */}
           {showApiSettings && (
             <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-800">
-                    Optional LLM API Settings (Any OpenAI-Compatible Provider)
+                    Optional API Key Settings (Google AI Studio or Any OpenAI-Compatible LLM)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Works with OpenAI, Gemini, Groq, OpenRouter, DeepSeek, Hugging Face, Ollama, etc. Stored only in browser sessionStorage.
+                    Paste a Google AI Studio key (AIza...) for both Dense 384d Embeddings & Gemini RAG, or enter any OpenAI-compatible Base URL & Model. Stored only in sessionStorage.
                   </p>
                 </div>
                 <button
@@ -453,47 +442,21 @@ export default function HomePage() {
                   onClick={() => setShowKeyText((prev) => !prev)}
                   className="text-[11px] font-medium text-indigo-600 hover:underline"
                 >
-                  {showKeyText ? "Hide keys" : "Show keys"}
+                  {showKeyText ? "Hide key" : "Show key"}
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    API Base URL
-                  </label>
-                  <input
-                    type="url"
-                    value={llmBaseUrl}
-                    onChange={(e) => updateBaseUrl(e.target.value)}
-                    placeholder="https://api.openai.com/v1 (or Gemini/Groq/OpenRouter/HF)"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    Model Name
-                  </label>
-                  <input
-                    type="text"
-                    value={llmModel}
-                    onChange={(e) => updateModel(e.target.value)}
-                    placeholder="gpt-4o-mini / gemini-2.5-flash / llama-3.1-8b-instant"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    LLM API Key
+                    API Key (Google AI Studio / Any LLM)
                   </label>
                   <div className="flex gap-2">
                     <input
                       type={showKeyText ? "text" : "password"}
                       value={llmApiKey}
                       onChange={(e) => updateLlmKey(e.target.value)}
-                      placeholder="sk-... / AIza... / gsk_... / hf_..."
+                      placeholder="AIza... / sk-... / gsk_..."
                       autoComplete="off"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                     />
@@ -511,27 +474,28 @@ export default function HomePage() {
 
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    Hugging Face Token (Optional — for Dense 384d Embeddings)
+                    API Base URL (Optional)
                   </label>
-                  <div className="flex gap-2">
-                    <input
-                      type={showKeyText ? "text" : "password"}
-                      value={hfToken}
-                      onChange={(e) => updateHfToken(e.target.value)}
-                      placeholder="hf_... (optional if LLM key is already hf_...)"
-                      autoComplete="off"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                    />
-                    {hfToken && (
-                      <button
-                        type="button"
-                        onClick={() => updateHfToken("")}
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-100"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
+                  <input
+                    type="url"
+                    value={llmBaseUrl}
+                    onChange={(e) => updateBaseUrl(e.target.value)}
+                    placeholder="Auto-detected from key (or custom URL)"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    Model Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={llmModel}
+                    onChange={(e) => updateModel(e.target.value)}
+                    placeholder="gemini-2.5-flash (or custom model)"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  />
                 </div>
               </div>
             </div>
@@ -697,10 +661,10 @@ export default function HomePage() {
               />
               <ResultColumn
                 title="Dense Retrieval"
-                subtitle="all-MiniLM-L6-v2 (384d Cosine)"
+                subtitle={`${serverConfig.embedding_model} (384d Cosine)`}
                 badgeColor="bg-sky-100 text-sky-800"
                 hits={results.dense}
-                emptyMessage="Add a Hugging Face token in LLM API Key (or set HF_TOKEN on the server) to enable Dense 384d embeddings."
+                emptyMessage="Add a Google AI Studio key in API Key Settings (or set GEMINI_API_KEY on Vercel) to enable Dense 384d embeddings."
               />
               <ResultColumn
                 title="Hybrid Fusion (RRF)"
