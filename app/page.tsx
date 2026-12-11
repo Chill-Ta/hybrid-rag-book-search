@@ -285,8 +285,44 @@ export default function HomePage() {
         if (data.warning) setStatusNote(data.warning);
         else setStatusNote(null);
 
+        // If embeddings are now available, automatically backfill any books indexed in Sparse-only mode
+        let searchableBooks = activeBooks;
+        if (data.embedding) {
+          const updatedMap = new Map<string, IndexedBook>();
+          for (const book of activeBooks) {
+            const missingEmbeddings = book.chunks.some((c) => c.embedding === null);
+            if (!missingEmbeddings) continue;
+
+            const embRes = await fetch("/api/embed-chunks", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...buildGeminiHeaders(),
+              },
+              body: JSON.stringify({ texts: book.chunks.map((c) => c.text) }),
+            });
+            const embData = await embRes.json();
+            if (embRes.ok && Array.isArray(embData.embeddings)) {
+              const updatedBook: IndexedBook = {
+                ...book,
+                dense_ready: true,
+                chunks: book.chunks.map((c, idx) => ({
+                  ...c,
+                  embedding: embData.embeddings[idx] ?? null,
+                })),
+              };
+              await saveBook(updatedBook);
+              updatedMap.set(updatedBook.id, updatedBook);
+            }
+          }
+          if (updatedMap.size > 0) {
+            setBooks((prev) => prev.map((b) => updatedMap.get(b.id) ?? b));
+            searchableBooks = activeBooks.map((b) => updatedMap.get(b.id) ?? b);
+          }
+        }
+
         const searchResults = runHybridSearch(
-          activeBooks,
+          searchableBooks,
           trimmed,
           data.tokens ?? [],
           data.embedding ?? null,
@@ -664,7 +700,11 @@ export default function HomePage() {
                 subtitle={`${serverConfig.embedding_model} (384d Cosine)`}
                 badgeColor="bg-sky-100 text-sky-800"
                 hits={results.dense}
-                emptyMessage="Add a Google AI Studio key in API Key Settings (or set GEMINI_API_KEY on Vercel) to enable Dense 384d embeddings."
+                emptyMessage={
+                  denseActive
+                    ? "Dense embeddings were unavailable for this query. Check the warning banner above or verify your Gemini API key."
+                    : "Add a Google AI Studio key in API Key Settings (or set GEMINI_API_KEY on Vercel) to enable Dense 384d embeddings."
+                }
               />
               <ResultColumn
                 title="Hybrid Fusion (RRF)"

@@ -43,6 +43,10 @@ class EmbedRequest(BaseModel):
     query: str
 
 
+class EmbedChunksRequest(BaseModel):
+    texts: list[str]
+
+
 class IngestTextRequest(BaseModel):
     title: str
     text: str
@@ -250,6 +254,21 @@ async def embed_query(
         "query": query,
         "tokens": tokens,
         "embedding": vectors[0] if vectors else None,
+        "dense_ready": vectors is not None,
+        "warning": warning,
+    }
+
+
+@app.post("/api/embed-chunks")
+async def embed_chunks(
+    req: EmbedChunksRequest,
+    x_gemini_key: str | None = Header(default=None),
+):
+    if not req.texts:
+        return {"embeddings": [], "dense_ready": False, "warning": None}
+    vectors, warning = await fetch_embeddings(req.texts[:MAX_CHUNKS], x_gemini_key)
+    return {
+        "embeddings": vectors,
         "dense_ready": vectors is not None,
         "warning": warning,
     }
