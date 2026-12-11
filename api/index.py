@@ -30,7 +30,7 @@ GEMINI_BATCH_EMBED_URL = (
 DEFAULT_LLM_BASE_URL = os.getenv(
     "LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"
 )
-DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
 
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
 CHUNK_WORDS = 180
@@ -277,7 +277,7 @@ async def embed_chunks(
 def infer_llm_defaults(api_key: str) -> tuple[str, str]:
     """Auto-detect default OpenAI-compatible base_url & model from common API key prefixes."""
     if api_key.startswith("AIza"):
-        return "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"
+        return "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"
     if api_key.startswith("sk-or-"):
         return "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"
     if api_key.startswith("gsk_"):

@@ -34,7 +34,7 @@ Set in `.env.local` (for local dev) or Vercel Project Settings:
 
 - `GEMINI_API_KEY` *(optional for Sparse-only; required for Dense 384d embeddings & Gemini RAG answers)* — Google AI Studio API key (`AIza...`).
 - `GEMINI_EMBED_MODEL` *(optional)* — Defaults to `gemini-embedding-001` (384d).
-- `LLM_MODEL` *(optional)* — Defaults to `gemini-2.5-flash`.
+- `LLM_MODEL` *(optional)* — Defaults to `gemini-3.5-flash-lite`.
 
 ## Local Development
 

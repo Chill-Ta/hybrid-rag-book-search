@@ -85,7 +85,7 @@ export default function HomePage() {
     dense_configured: false,
     llm_configured: false,
     embedding_model: "gemini-embedding-001",
-    llm_model: "gemini-2.5-flash",
+    llm_model: "gemini-3.5-flash-lite",
   });
 
   // Optional user-supplied API key / custom OpenAI-compatible config (sessionStorage only)
@@ -529,7 +529,7 @@ export default function HomePage() {
                     type="text"
                     value={llmModel}
                     onChange={(e) => updateModel(e.target.value)}
-                    placeholder="gemini-2.5-flash (or custom model)"
+                    placeholder="gemini-3.5-flash-lite (or custom model)"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                   />
                 </div>
