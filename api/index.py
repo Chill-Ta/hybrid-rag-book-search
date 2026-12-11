@@ -3,7 +3,7 @@ import io
 import os
 import re
 import uuid
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
@@ -25,37 +25,14 @@ HF_EMBED_URL = (
     "https://router.huggingface.co/hf-inference/models/"
     "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
 )
-
-PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
-    "huggingface": {
-        "url": "https://router.huggingface.co/v1/chat/completions",
-        "model": os.getenv("HF_CHAT_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
-        "env": "HF_TOKEN",
-    },
-    "gemini": {
-        "url": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        "model": "gemini-2.5-flash",
-        "env": "GEMINI_API_KEY",
-    },
-    "openai": {
-        "url": "https://api.openai.com/v1/chat/completions",
-        "model": "gpt-4o-mini",
-        "env": "OPENAI_API_KEY",
-    },
-    "groq": {
-        "url": "https://api.groq.com/openai/v1/chat/completions",
-        "model": "llama-3.1-8b-instant",
-        "env": "GROQ_API_KEY",
-    },
-}
+DEFAULT_LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://router.huggingface.co/v1")
+DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
 
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
 CHUNK_WORDS = 180
 CHUNK_OVERLAP = 35
 MAX_CHUNKS = 180
 EMBED_BATCH_SIZE = 32
-
-LLMProvider = Literal["huggingface", "gemini", "openai", "groq"]
 
 
 class EmbedRequest(BaseModel):
@@ -77,9 +54,9 @@ class ContextChunk(BaseModel):
 class AnswerRequest(BaseModel):
     query: str
     contexts: list[ContextChunk]
-    provider: LLMProvider = "huggingface"
-    api_key: str | None = None
+    base_url: str | None = None
     model: str | None = None
+    api_key: str | None = None
 
 
 def tokenize_and_stem(text: str) -> list[str]:
@@ -260,15 +237,21 @@ async def generate_answer(req: AnswerRequest):
     if not req.contexts:
         raise HTTPException(status_code=400, detail="No retrieved chunks provided.")
 
-    cfg = PROVIDER_DEFAULTS[req.provider]
-    api_key = (req.api_key or "").strip() or os.getenv(cfg["env"])
+    base_url = ((req.base_url or "").strip() or DEFAULT_LLM_BASE_URL).rstrip("/")
+    if not (base_url.startswith("https://") or base_url.startswith("http://")):
+        raise HTTPException(status_code=400, detail="Base URL must start with http:// or https://")
+
+    endpoint = (
+        base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    )
+    model = (req.model or "").strip() or DEFAULT_LLM_MODEL
+    api_key = (req.api_key or "").strip() or os.getenv("LLM_API_KEY") or os.getenv("HF_TOKEN")
     if not api_key:
         raise HTTPException(
             status_code=400,
-            detail=f"Missing API key for {req.provider}. Enter your API key in API Settings or set {cfg['env']} on the server.",
+            detail="Missing LLM API key. Enter your API key in LLM API Settings or configure LLM_API_KEY / HF_TOKEN on the server.",
         )
 
-    model = (req.model or "").strip() or cfg["model"]
     context_block = "\n\n".join(
         f"[{i}] ({c.book_title}, Chunk #{c.chunk_index}"
         + (f", p.{c.page}" if c.page else "")
@@ -283,33 +266,12 @@ async def generate_answer(req: AnswerRequest):
     user_prompt = f"Question: {req.query}\n\nPassages:\n{context_block}"
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        if req.provider == "gemini":
-            url = cfg["url"].format(model=model)
-            resp = await client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json={
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400},
-                },
-            )
-            if resp.status_code != 200:
-                raise HTTPException(
-                    status_code=502, detail=f"Gemini API error ({resp.status_code}). Check your API key."
-                )
-            payload = resp.json()
-            candidates = payload.get("candidates") or []
-            parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
-            answer = "".join(p.get("text", "") for p in parts).strip()
-            if not answer:
-                raise HTTPException(status_code=502, detail="Empty response from Gemini API.")
-            return {"answer": answer, "model": f"gemini/{model}"}
-
-        # OpenAI-compatible providers: huggingface, openai, groq
         resp = await client.post(
-            cfg["url"],
-            headers={"Authorization": f"Bearer {api_key}"},
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
             json={
                 "model": model,
                 "messages": [
@@ -323,8 +285,11 @@ async def generate_answer(req: AnswerRequest):
         if resp.status_code != 200:
             raise HTTPException(
                 status_code=502,
-                detail=f"{req.provider.title()} API error ({resp.status_code}). Check your API key.",
+                detail=f"LLM API error ({resp.status_code}). Check your Base URL, Model, and API Key.",
             )
         payload = resp.json()
-        answer = payload["choices"][0]["message"]["content"].strip()
-        return {"answer": answer, "model": f"{req.provider}/{model}"}
+        choices = payload.get("choices") or []
+        content = choices[0].get("message", {}).get("content", "").strip() if choices else ""
+        if not content:
+            raise HTTPException(status_code=502, detail="Empty response from LLM API.")
+        return {"answer": content, "model": model}

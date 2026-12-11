@@ -6,36 +6,8 @@ import { SAMPLE_BOOK } from "@/lib/sample-books";
 import { deleteBook, loadBooks, saveBook } from "@/lib/storage";
 import type { IndexedBook, SearchHit, SearchResults } from "@/lib/types";
 
-type LLMProvider = "huggingface" | "gemini" | "openai" | "groq";
-
-const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string; placeholder: string; model: string }> = [
-  {
-    id: "huggingface",
-    label: "Hugging Face",
-    placeholder: "hf_xxxxxxxxxxxxxxxxxxxxxxxxx",
-    model: "Qwen/Qwen2.5-7B-Instruct",
-  },
-  {
-    id: "gemini",
-    label: "Google Gemini",
-    placeholder: "AIzaSyxxxxxxxxxxxxxxxxxxxxxxx",
-    model: "gemini-2.5-flash",
-  },
-  {
-    id: "openai",
-    label: "OpenAI",
-    placeholder: "sk-xxxxxxxxxxxxxxxxxxxxxxxxx",
-    model: "gpt-4o-mini",
-  },
-  {
-    id: "groq",
-    label: "Groq",
-    placeholder: "gsk_xxxxxxxxxxxxxxxxxxxxxxxx",
-    model: "llama-3.1-8b-instant",
-  },
-];
-
-const SESSION_PROVIDER_KEY = "hybrid-rag-llm-provider";
+const SESSION_BASE_URL_KEY = "hybrid-rag-llm-base-url";
+const SESSION_MODEL_KEY = "hybrid-rag-llm-model";
 const SESSION_API_KEY = "hybrid-rag-llm-key";
 const SESSION_HF_KEY = "hybrid-rag-hf-token";
 
@@ -102,9 +74,10 @@ export default function HomePage() {
   const [results, setResults] = useState<SearchResults | null>(null);
   const [answer, setAnswer] = useState<{ text: string; model: string } | null>(null);
 
-  // Optional user-supplied API keys (stored only in sessionStorage)
+  // Optional user-supplied OpenAI-compatible LLM config (stored only in sessionStorage)
   const [showApiSettings, setShowApiSettings] = useState(false);
-  const [llmProvider, setLlmProvider] = useState<LLMProvider>("huggingface");
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmModel, setLlmModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
   const [hfToken, setHfToken] = useState("");
   const [showKeyText, setShowKeyText] = useState(false);
@@ -124,12 +97,12 @@ export default function HomePage() {
         if (!active) return;
         setBooks(loaded);
         try {
-          const savedProvider = sessionStorage.getItem(SESSION_PROVIDER_KEY) as LLMProvider | null;
+          const savedBaseUrl = sessionStorage.getItem(SESSION_BASE_URL_KEY);
+          const savedModel = sessionStorage.getItem(SESSION_MODEL_KEY);
           const savedKey = sessionStorage.getItem(SESSION_API_KEY);
           const savedHf = sessionStorage.getItem(SESSION_HF_KEY);
-          if (savedProvider && PROVIDER_OPTIONS.some((p) => p.id === savedProvider)) {
-            setLlmProvider(savedProvider);
-          }
+          if (savedBaseUrl) setLlmBaseUrl(savedBaseUrl);
+          if (savedModel) setLlmModel(savedModel);
           if (savedKey) setLlmApiKey(savedKey);
           if (savedHf) setHfToken(savedHf);
         } catch {
@@ -143,33 +116,39 @@ export default function HomePage() {
     };
   }, []);
 
-  const effectiveHfToken = llmProvider === "huggingface" ? llmApiKey.trim() : hfToken.trim();
+  const effectiveHfToken =
+    hfToken.trim() ||
+    (llmApiKey.trim().startsWith("hf_") ? llmApiKey.trim() : "");
 
   const buildHfHeaders = useCallback((): Record<string, string> => {
     return effectiveHfToken ? { "X-HF-Token": effectiveHfToken } : {};
   }, [effectiveHfToken]);
 
-  const updateProvider = (next: LLMProvider) => {
-    setLlmProvider(next);
+  const persistSession = (key: string, value: string) => {
     try {
-      sessionStorage.setItem(SESSION_PROVIDER_KEY, next);
+      if (value) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
     } catch {}
+  };
+
+  const updateBaseUrl = (value: string) => {
+    setLlmBaseUrl(value);
+    persistSession(SESSION_BASE_URL_KEY, value);
+  };
+
+  const updateModel = (value: string) => {
+    setLlmModel(value);
+    persistSession(SESSION_MODEL_KEY, value);
   };
 
   const updateLlmKey = (value: string) => {
     setLlmApiKey(value);
-    try {
-      if (value) sessionStorage.setItem(SESSION_API_KEY, value);
-      else sessionStorage.removeItem(SESSION_API_KEY);
-    } catch {}
+    persistSession(SESSION_API_KEY, value);
   };
 
   const updateHfToken = (value: string) => {
     setHfToken(value);
-    try {
-      if (value) sessionStorage.setItem(SESSION_HF_KEY, value);
-      else sessionStorage.removeItem(SESSION_HF_KEY);
-    } catch {}
+    persistSession(SESSION_HF_KEY, value);
   };
 
   const activeBooks =
@@ -314,7 +293,8 @@ export default function HomePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: results.query,
-          provider: llmProvider,
+          base_url: llmBaseUrl.trim() || null,
+          model: llmModel.trim() || null,
           api_key: llmApiKey.trim() || null,
           contexts: results.hybrid.map((h) => ({
             book_title: h.book_title,
@@ -335,8 +315,6 @@ export default function HomePage() {
   };
 
   const hasSampleBook = books.some((b) => b.title === SAMPLE_BOOK.title);
-  const currentProviderMeta =
-    PROVIDER_OPTIONS.find((p) => p.id === llmProvider) ?? PROVIDER_OPTIONS[0];
   const hasAnyCustomKey = Boolean(llmApiKey.trim() || hfToken.trim());
 
   return (
@@ -413,10 +391,10 @@ export default function HomePage() {
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-800">
-                    Optional API Key Configuration
+                    Optional LLM API Settings (Any OpenAI-Compatible Provider)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Bring your own key for Grounded RAG answers (and Dense embeddings). Stored only in browser sessionStorage.
+                    Works with OpenAI, Gemini, Groq, OpenRouter, DeepSeek, Hugging Face, Ollama, etc. Stored only in browser sessionStorage.
                   </p>
                 </div>
                 <button
@@ -428,35 +406,43 @@ export default function HomePage() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    LLM Provider
+                    API Base URL
                   </label>
-                  <select
-                    value={llmProvider}
-                    onChange={(e) => updateProvider(e.target.value as LLMProvider)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                  >
-                    {PROVIDER_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label} ({opt.model})
-                      </option>
-                    ))}
-                  </select>
+                  <input
+                    type="url"
+                    value={llmBaseUrl}
+                    onChange={(e) => updateBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1 (or Gemini/Groq/OpenRouter/HF)"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    {currentProviderMeta.label} API Key
-                    {llmProvider === "huggingface" && " (used for both Dense 384d & LLM)"}
+                    Model Name
+                  </label>
+                  <input
+                    type="text"
+                    value={llmModel}
+                    onChange={(e) => updateModel(e.target.value)}
+                    placeholder="gpt-4o-mini / gemini-2.5-flash / llama-3.1-8b-instant"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    LLM API Key
                   </label>
                   <div className="flex gap-2">
                     <input
                       type={showKeyText ? "text" : "password"}
                       value={llmApiKey}
                       onChange={(e) => updateLlmKey(e.target.value)}
-                      placeholder={currentProviderMeta.placeholder}
+                      placeholder="sk-... / AIza... / gsk_... / hf_..."
                       autoComplete="off"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                     />
@@ -471,10 +457,8 @@ export default function HomePage() {
                     )}
                   </div>
                 </div>
-              </div>
 
-              {llmProvider !== "huggingface" && (
-                <div className="mt-3">
+                <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
                     Hugging Face Token (Optional — for Dense 384d Embeddings)
                   </label>
@@ -483,7 +467,7 @@ export default function HomePage() {
                       type={showKeyText ? "text" : "password"}
                       value={hfToken}
                       onChange={(e) => updateHfToken(e.target.value)}
-                      placeholder="hf_xxxxxxxxxxxxxxxxxxxxxxxxx (leave blank to use server HF_TOKEN or Sparse mode)"
+                      placeholder="hf_... (optional if LLM key is already hf_...)"
                       autoComplete="off"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                     />
@@ -498,7 +482,7 @@ export default function HomePage() {
                     )}
                   </div>
                 </div>
-              )}
+              </div>
             </div>
           )}
 
@@ -635,9 +619,7 @@ export default function HomePage() {
                 onClick={handleGenerateAnswer}
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
               >
-                {answering
-                  ? "Generating RAG Answer..."
-                  : `Generate RAG Answer (${currentProviderMeta.label})`}
+                {answering ? "Generating RAG Answer..." : "Generate RAG Answer from Top-5 RRF"}
               </button>
             </div>
 
