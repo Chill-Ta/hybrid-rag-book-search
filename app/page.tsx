@@ -1,193 +1,473 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-
-interface SearchHit {
-  doc_id: number;
-  title: string;
-  score: number;
-  snippet: string;
-}
-
-interface SearchResponse {
-  query: string;
-  sparse: SearchHit[];
-  dense: SearchHit[];
-  hybrid: SearchHit[];
-}
+import { useCallback, useEffect, useRef, useState } from "react";
+import { runHybridSearch } from "@/lib/retrieval";
+import { SAMPLE_BOOK } from "@/lib/sample-books";
+import { deleteBook, loadBooks, saveBook } from "@/lib/storage";
+import type { IndexedBook, SearchHit, SearchResults } from "@/lib/types";
 
 interface ResultColumnProps {
   title: string;
   subtitle: string;
   badgeColor: string;
   hits: SearchHit[];
+  emptyMessage?: string;
 }
 
-const DEFAULT_QUERY = "machine learning is cool";
-
-async function fetchSearch(targetQuery: string): Promise<SearchResponse> {
-  const res = await fetch("/api/search", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query: targetQuery, top_k: 5 }),
-  });
-  const json = await res.json();
-  if (!res.ok) throw new Error(json.detail || "Search failed");
-  return json as SearchResponse;
-}
-
-function ResultColumn({ title, subtitle, badgeColor, hits }: ResultColumnProps) {
+function ResultColumn({
+  title,
+  subtitle,
+  badgeColor,
+  hits,
+  emptyMessage,
+}: ResultColumnProps) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+    <div className="flex flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="mb-4 border-b border-slate-100 pb-3">
         <span className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-semibold ${badgeColor}`}>
           {title}
         </span>
         <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
       </div>
-      <div className="space-y-3">
-        {hits.map((hit, idx) => (
-          <div key={hit.doc_id} className="rounded-lg bg-slate-50 p-3">
-            <div className="flex items-start justify-between gap-2">
-              <h3 className="text-sm font-semibold text-slate-800">
-                #{idx + 1} {hit.title}
-              </h3>
-              <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 font-mono text-xs text-slate-700">
-                {hit.score.toFixed(4)}
-              </span>
+      {hits.length === 0 ? (
+        <p className="py-6 text-center text-xs text-slate-400">
+          {emptyMessage ?? "No matching passages."}
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {hits.map((hit, idx) => (
+            <div key={hit.key} className="rounded-lg bg-slate-50 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="truncate text-xs font-semibold text-slate-800">
+                    #{idx + 1} {hit.book_title}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Chunk #{hit.chunk_index}
+                    {hit.page !== null ? ` · Page ${hit.page}` : ""}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                  {hit.score.toFixed(4)}
+                </span>
+              </div>
+              <p className="mt-2 line-clamp-4 text-xs leading-relaxed text-slate-600">
+                {hit.text}
+              </p>
             </div>
-            <p className="mt-1.5 line-clamp-2 text-xs text-slate-600">{hit.snippet}</p>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
 export default function HomePage() {
-  const [query, setQuery] = useState(DEFAULT_QUERY);
-  const [presets, setPresets] = useState<string[]>([]);
-  const [data, setData] = useState<SearchResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [books, setBooks] = useState<IndexedBook[]>([]);
+  const [selectedBookId, setSelectedBookId] = useState<string>("all");
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<SearchResults | null>(null);
+  const [answer, setAnswer] = useState<{ text: string; model: string } | null>(null);
+
+  const [uploading, setUploading] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [answering, setAnswering] = useState(false);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSearch = useCallback(async (targetQuery: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      setData(await fetchSearch(targetQuery));
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Unexpected error");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let active = true;
-
-    fetch("/api/presets")
-      .then((res) => res.json())
-      .then((d) => {
-        if (active) setPresets(d.presets || []);
+    loadBooks()
+      .then((loaded) => {
+        if (active) setBooks(loaded);
       })
       .catch(() => {});
-
-    fetchSearch(DEFAULT_QUERY)
-      .then((json) => {
-        if (active) setData(json);
-      })
-      .catch((err: unknown) => {
-        if (active) {
-          setError(err instanceof Error ? err.message : "Unexpected error");
-        }
-      });
-
     return () => {
       active = false;
     };
   }, []);
+
+  const activeBooks =
+    selectedBookId === "all"
+      ? books
+      : books.filter((b) => b.id === selectedBookId);
+
+  const totalChunks = activeBooks.reduce((sum, b) => sum + b.chunk_count, 0);
+
+  const handleUploadFile = async (file: File) => {
+    setUploading(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch("/api/ingest", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to index book.");
+
+      const newBook: IndexedBook = {
+        ...data,
+        created_at: Date.now(),
+      };
+      await saveBook(newBook);
+      setBooks((prev) => [newBook, ...prev]);
+      setSelectedBookId(newBook.id);
+      setResults(null);
+      setAnswer(null);
+
+      if (data.warning) {
+        setStatusNote(data.warning);
+      } else if (data.truncated) {
+        setStatusNote(
+          `Indexed first ${data.chunk_count} chunks (demo limit) of "${newBook.title}".`
+        );
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleLoadSample = async () => {
+    setUploading(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch("/api/ingest-text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: SAMPLE_BOOK.title,
+          text: SAMPLE_BOOK.text,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to load sample book.");
+
+      const newBook: IndexedBook = {
+        ...data,
+        created_at: Date.now(),
+      };
+      await saveBook(newBook);
+      setBooks((prev) => [newBook, ...prev]);
+      setSelectedBookId(newBook.id);
+      setQuery(SAMPLE_BOOK.suggestedQueries[0]);
+      setResults(null);
+      setAnswer(null);
+      if (data.warning) setStatusNote(data.warning);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to load sample book.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDeleteBook = async (id: string) => {
+    await deleteBook(id);
+    setBooks((prev) => prev.filter((b) => b.id !== id));
+    if (selectedBookId === id) setSelectedBookId("all");
+    setResults(null);
+    setAnswer(null);
+  };
+
+  const handleSearch = useCallback(
+    async (targetQuery: string) => {
+      const trimmed = targetQuery.trim();
+      if (!trimmed || activeBooks.length === 0) return;
+
+      setSearching(true);
+      setError(null);
+      setAnswer(null);
+      try {
+        const res = await fetch("/api/embed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: trimmed }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Search failed.");
+
+        if (data.warning) setStatusNote(data.warning);
+
+        const searchResults = runHybridSearch(
+          activeBooks,
+          trimmed,
+          data.tokens ?? [],
+          data.embedding ?? null,
+          5
+        );
+        setResults(searchResults);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Unexpected search error.");
+      } finally {
+        setSearching(false);
+      }
+    },
+    [activeBooks]
+  );
+
+  const handleGenerateAnswer = async () => {
+    if (!results || results.hybrid.length === 0) return;
+    setAnswering(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: results.query,
+          contexts: results.hybrid.map((h) => ({
+            book_title: h.book_title,
+            chunk_index: h.chunk_index,
+            page: h.page,
+            text: h.text,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to generate RAG answer.");
+      setAnswer({ text: data.answer, model: data.model });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to generate answer.");
+    } finally {
+      setAnswering(false);
+    }
+  };
+
+  const hasSampleBook = books.some((b) => b.title === SAMPLE_BOOK.title);
 
   return (
     <main className="min-h-screen bg-slate-50 px-4 py-10 text-slate-900">
       <div className="mx-auto max-w-6xl">
         <header className="mb-8 text-center">
           <h1 className="text-3xl font-bold tracking-tight text-slate-900">
-            Hybrid Information Retrieval Engine
+            Hybrid RAG Book Search
           </h1>
-          <p className="mt-2 text-sm text-slate-600">
-            Comparing Sparse Lexical Matching (Sublinear TF-IDF), Dense Semantic Search (BERT 384d), and Reciprocal Rank Fusion
+          <p className="mx-auto mt-2 max-w-2xl text-sm text-slate-600">
+            Upload any English book (.txt or .pdf) to run chunk-level Hybrid Retrieval comparing{" "}
+            <span className="font-medium text-amber-700">Sparse TF-IDF</span>,{" "}
+            <span className="font-medium text-sky-700">Dense BERT (384d)</span>, and{" "}
+            <span className="font-medium text-emerald-700">Reciprocal Rank Fusion</span>{" "}
+            with zero-database browser persistence.
           </p>
         </header>
 
+        {/* Upload & Library Section */}
+        <section className="mb-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-800">Book Library</h2>
+              <p className="text-xs text-slate-500">
+                Upload English .txt or .pdf books (max 4 MB). Stored locally in your browser via IndexedDB.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.pdf"
+                disabled={uploading}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleUploadFile(file);
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {uploading ? "Indexing book..." : "+ Upload Book (.txt / .pdf)"}
+              </button>
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={handleLoadSample}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Load Demo Book
+              </button>
+            </div>
+          </div>
+
+          {books.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+              <button
+                type="button"
+                onClick={() => setSelectedBookId("all")}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                  selectedBookId === "all"
+                    ? "bg-slate-900 text-white"
+                    : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                All Books ({books.length})
+              </button>
+              {books.map((book) => (
+                <div
+                  key={book.id}
+                  className={`flex items-center gap-1.5 rounded-full py-1 pl-3 pr-2 text-xs transition ${
+                    selectedBookId === book.id
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-200 bg-white text-slate-700"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBookId(book.id)}
+                    className="max-w-[200px] truncate font-medium"
+                    title={`${book.title} (${book.chunk_count} chunks, ${book.total_words.toLocaleString()} words)`}
+                  >
+                    {book.title}
+                  </button>
+                  <span
+                    className={`text-[10px] ${
+                      selectedBookId === book.id ? "text-indigo-100" : "text-slate-400"
+                    }`}
+                  >
+                    {book.chunk_count}c
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteBook(book.id)}
+                    aria-label={`Remove ${book.title}`}
+                    className={`ml-0.5 rounded-full px-1 text-xs hover:opacity-80 ${
+                      selectedBookId === book.id ? "text-indigo-100" : "text-slate-400 hover:text-red-600"
+                    }`}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Search Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             handleSearch(query);
           }}
-          className="mx-auto mb-4 flex max-w-2xl gap-2"
+          className="mx-auto mb-3 flex max-w-3xl gap-2"
         >
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search across 60 Project Gutenberg books..."
-            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm shadow-sm focus:border-indigo-500 focus:outline-none"
+            disabled={books.length === 0}
+            placeholder={
+              books.length === 0
+                ? "Upload a book or click 'Load Demo Book' to start searching..."
+                : `Ask a question or search across ${totalChunks} chunks...`
+            }
+            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm shadow-sm focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
           />
           <button
             type="submit"
-            disabled={loading}
+            disabled={searching || books.length === 0 || !query.trim()}
             className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
           >
-            {loading ? "Searching..." : "Search"}
+            {searching ? "Searching..." : "Search"}
           </button>
         </form>
 
-        {presets.length > 0 && (
-          <div className="mx-auto mb-8 flex max-w-2xl flex-wrap items-center justify-center gap-2">
-            <span className="text-xs text-slate-500">Benchmark queries:</span>
-            {presets.map((p) => (
+        {/* Suggested Queries for Demo Book */}
+        {hasSampleBook && (
+          <div className="mx-auto mb-6 flex max-w-3xl flex-wrap items-center justify-center gap-2">
+            <span className="text-xs text-slate-500">Try asking:</span>
+            {SAMPLE_BOOK.suggestedQueries.map((q) => (
               <button
-                key={p}
+                key={q}
                 type="button"
                 onClick={() => {
-                  setQuery(p);
-                  handleSearch(p);
+                  setQuery(q);
+                  handleSearch(q);
                 }}
                 className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs text-slate-700 hover:bg-slate-100"
               >
-                {p}
+                {q}
               </button>
             ))}
           </div>
         )}
 
+        {/* Status / Error Banners */}
+        {statusNote && (
+          <div className="mx-auto mb-4 max-w-3xl rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-xs text-amber-800">
+            {statusNote}
+          </div>
+        )}
         {error && (
-          <div className="mx-auto mb-6 max-w-2xl rounded-lg border border-red-200 bg-red-50 p-3 text-center text-sm text-red-700">
+          <div className="mx-auto mb-4 max-w-3xl rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-center text-sm text-red-700">
             {error}
           </div>
         )}
 
-        {data && (
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
-            <ResultColumn
-              title="Sparse Retrieval"
-              subtitle="Inverted Index + Sublinear TF-IDF"
-              badgeColor="bg-amber-100 text-amber-800"
-              hits={data.sparse}
-            />
-            <ResultColumn
-              title="Dense Retrieval"
-              subtitle="BERT 384d Cosine Similarity"
-              badgeColor="bg-sky-100 text-sky-800"
-              hits={data.dense}
-            />
-            <ResultColumn
-              title="Hybrid Fusion (RRF)"
-              subtitle="Reciprocal Rank Fusion (k=60)"
-              badgeColor="bg-emerald-100 text-emerald-800"
-              hits={data.hybrid}
-            />
+        {/* Results Section */}
+        {results && (
+          <div className="space-y-6">
+            {/* Toolbar + RAG Answer Trigger */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3 shadow-sm">
+              <div className="text-xs text-slate-600">
+                Retrieved top passages across{" "}
+                <span className="font-semibold text-slate-800">{totalChunks} chunks</span> in{" "}
+                <span className="font-mono font-semibold text-slate-800">
+                  {results.latency_ms} ms
+                </span>
+                {!results.dense_used && " (Sparse-only fallback)"}
+              </div>
+              <button
+                type="button"
+                disabled={answering || results.hybrid.length === 0}
+                onClick={handleGenerateAnswer}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {answering ? "Generating RAG Answer..." : "Generate RAG Answer from Top-5 RRF"}
+              </button>
+            </div>
+
+            {answer && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-5 shadow-sm">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                    Grounded RAG Answer
+                  </span>
+                  <span className="font-mono text-[11px] text-emerald-700">{answer.model}</span>
+                </div>
+                <p className="whitespace-pre-line text-sm leading-relaxed text-slate-800">
+                  {answer.text}
+                </p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
+              <ResultColumn
+                title="Sparse Retrieval"
+                subtitle="Porter Stemmer + Sublinear TF-IDF"
+                badgeColor="bg-amber-100 text-amber-800"
+                hits={results.sparse}
+              />
+              <ResultColumn
+                title="Dense Retrieval"
+                subtitle="all-MiniLM-L6-v2 (384d Cosine)"
+                badgeColor="bg-sky-100 text-sky-800"
+                hits={results.dense}
+                emptyMessage="Set HF_TOKEN on the server to enable Dense 384d embeddings."
+              />
+              <ResultColumn
+                title="Hybrid Fusion (RRF)"
+                subtitle="Reciprocal Rank Fusion (k=60)"
+                badgeColor="bg-emerald-100 text-emerald-800"
+                hits={results.hybrid}
+              />
+            </div>
           </div>
         )}
       </div>

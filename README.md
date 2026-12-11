@@ -1,36 +1,56 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Hybrid RAG Book Search
 
-## Getting Started
+Upload any English book (`.txt` or `.pdf`) and run **chunk-level Hybrid RAG** comparing **Sparse Retrieval (Porter Stemmer + Sublinear TF-IDF)**, **Dense Semantic Retrieval (`all-MiniLM-L6-v2` 384d Cosine Similarity)**, and **Reciprocal Rank Fusion (RRF, $k=60$)** — plus optional grounded LLM answer generation with inline citations.
 
-First, run the development server:
+Designed for **Zero-Database Serverless Deployment** on Vercel:
+- **Stateless FastAPI backend** (`api/index.py`) handles `.txt`/`.pdf` parsing (`pypdf`), overlapping word chunking, Porter stemming (`api/porter_stemmer.py`), batched HuggingFace embeddings, and grounded RAG answer generation.
+- **Browser IndexedDB persistence** (`lib/storage.ts`) stores indexed books and chunk embeddings locally in the user's browser across reloads.
+- **Client-side Hybrid Retrieval Engine** (`lib/retrieval.ts`) executes Sublinear TF-IDF, 384d Cosine Similarity, and RRF in milliseconds with zero database cost.
+- **Built-in Demo Book** (*Alice's Adventures in Wonderland* excerpt) for one-click testing.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## Project Structure
+
+```text
+hybrid-rag-search/
+├── api/
+│   ├── index.py             # FastAPI backend (Vercel Python Runtime)
+│   └── porter_stemmer.py    # Pure-Python Porter Stemmer (zero dependencies)
+├── app/
+│   ├── globals.css
+│   ├── layout.tsx
+│   └── page.tsx             # Next.js + Tailwind CSS UI
+├── lib/
+│   ├── retrieval.ts         # Sparse TF-IDF, Dense Cosine, and RRF engine
+│   ├── sample-books.ts      # Built-in demo book for instant testing
+│   ├── storage.ts           # IndexedDB persistence layer
+│   └── types.ts             # Shared TypeScript interfaces
+├── requirements.txt         # Python dependencies for Vercel
+└── vercel.json              # Route /api/* to FastAPI
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Environment Variables
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Set in `.env.local` (for local dev) or Vercel Project Settings:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- `HF_TOKEN` *(optional for Sparse-only; required for Dense 384d embeddings & LLM RAG answers)* — HuggingFace Inference API token.
+- `HF_CHAT_MODEL` *(optional)* — Defaults to `Qwen/Qwen2.5-7B-Instruct`.
 
-## Learn More
+## Local Development
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+# Install frontend dependencies
+npm install
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+# Install Python dependencies
+pip install -r requirements.txt
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+# Run Next.js dev server
+npm run dev
+```
 
-## Deploy on Vercel
+## Deploy to Vercel
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Push this repository to GitHub.
+2. Import the repository on [Vercel](https://vercel.com/new).
+3. Add `HF_TOKEN` in **Settings → Environment Variables**.
+4. Deploy — `/api/*` automatically routes to `api/index.py` via `vercel.json`.

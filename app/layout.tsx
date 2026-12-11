@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Hybrid Information Retrieval Engine",
+  title: "Hybrid RAG Book Search",
   description:
-    "Comparing Sparse Lexical Matching (Sublinear TF-IDF), Dense Semantic Search (BERT 384d), and Reciprocal Rank Fusion",
+    "Upload any English book (.txt or .pdf) for chunk-level Hybrid RAG combining Sparse TF-IDF, Dense BERT 384d embeddings, and Reciprocal Rank Fusion.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -1,157 +1,263 @@
-import json
-import math
+import asyncio
+import io
 import os
-import pickle
 import re
-from collections import Counter, defaultdict
-from pathlib import Path
+import uuid
+from typing import Any
 
 import httpx
-import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
+from pypdf import PdfReader
 
 try:
     from .porter_stemmer import PorterStemmer
 except ImportError:
     from porter_stemmer import PorterStemmer
 
-app = FastAPI(title="Hybrid Search Engine API")
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-ARTIFACTS_DIR = BASE_DIR / "artifacts"
-
-# โหลด Artifacts ครั้งเดียวตอน Cold Start
-with (ARTIFACTS_DIR / "search_index.pkl").open("rb") as f:
-    INDEX_DATA = pickle.load(f)
-
-TITLES: list[str] = INDEX_DATA["titles"]
-SNIPPETS: list[str] = INDEX_DATA["snippets"]
-TFIDF: dict[str, dict[int, float]] = INDEX_DATA["tfidf"]
-DOC_LENGTHS: list[float] = INDEX_DATA["doc_lengths"]
-
-DOC_EMBEDDINGS: np.ndarray = np.load(ARTIFACTS_DIR / "doc_embeddings.npy")
-DOC_NORMS: np.ndarray = np.linalg.norm(DOC_EMBEDDINGS, axis=1)
-
-RAW_PRESETS: dict[str, list[float]] = json.loads(
-    (ARTIFACTS_DIR / "preset_queries.json").read_text(encoding="utf-8")
-)
-PRESET_QUERIES: dict[str, np.ndarray] = {
-    k.strip().lower(): np.asarray(v, dtype=np.float32) for k, v in RAW_PRESETS.items()
-}
-PRESET_LABELS: list[str] = list(RAW_PRESETS.keys())
+app = FastAPI(title="Hybrid RAG Book Search API")
 
 ALPHANUM = re.compile(r"[^a-zA-Z0-9]")
+WHITESPACE = re.compile(r"\s+")
 STEMMER = PorterStemmer()
-HF_MODEL_URL = "https://router.huggingface.co/hf-inference/models/sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
-RRF_K = 60
+
+HF_EMBED_URL = (
+    "https://router.huggingface.co/hf-inference/models/"
+    "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
+)
+HF_CHAT_URL = "https://router.huggingface.co/v1/chat/completions"
+HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+
+MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (Vercel serverless payload safe limit)
+CHUNK_WORDS = 180
+CHUNK_OVERLAP = 35
+MAX_CHUNKS = 180
+EMBED_BATCH_SIZE = 32
 
 
-class SearchRequest(BaseModel):
+class EmbedRequest(BaseModel):
     query: str
-    top_k: int = 5
+
+
+class IngestTextRequest(BaseModel):
+    title: str
+    text: str
+
+
+class ContextChunk(BaseModel):
+    book_title: str
+    chunk_index: int
+    page: int | None = None
+    text: str
+
+
+class AnswerRequest(BaseModel):
+    query: str
+    contexts: list[ContextChunk]
 
 
 def tokenize_and_stem(text: str) -> list[str]:
     cleaned = (ALPHANUM.sub("", w) for w in text.lower().split())
-    return [STEMMER.stem(w) for w in cleaned if w]
+    return [STEMMER.stem(w) for w in cleaned if len(w) > 1]
 
 
-def sparse_search(query: str) -> list[tuple[int, float]]:
+def chunk_pages(pages: list[tuple[int | None, str]]) -> list[dict[str, Any]]:
+    """Split extracted text into overlapping word chunks while tracking page numbers."""
+    chunks: list[dict[str, Any]] = []
+    step = max(1, CHUNK_WORDS - CHUNK_OVERLAP)
+
+    for page_num, raw_text in pages:
+        clean = WHITESPACE.sub(" ", raw_text).strip()
+        if not clean:
+            continue
+        words = clean.split(" ")
+        start = 0
+        while start < len(words):
+            segment = " ".join(words[start : start + CHUNK_WORDS]).strip()
+            if len(segment.split(" ")) >= 20 or not chunks:
+                chunks.append(
+                    {
+                        "chunk_index": len(chunks) + 1,
+                        "page": page_num,
+                        "text": segment,
+                        "tokens": tokenize_and_stem(segment),
+                    }
+                )
+                if len(chunks) >= MAX_CHUNKS:
+                    return chunks
+            if start + CHUNK_WORDS >= len(words):
+                break
+            start += step
+
+    return chunks
+
+
+def extract_pages(filename: str, content: bytes) -> list[tuple[int | None, str]]:
+    lower = filename.lower()
+    if lower.endswith(".txt"):
+        text = content.decode("utf-8", errors="ignore")
+        return [(None, text)]
+    if lower.endswith(".pdf"):
+        try:
+            reader = PdfReader(io.BytesIO(content))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to read PDF: {exc}") from exc
+        pages: list[tuple[int | None, str]] = []
+        for idx, page in enumerate(reader.pages, start=1):
+            extracted = page.extract_text() or ""
+            if extracted.strip():
+                pages.append((idx, extracted))
+        if not pages:
+            raise HTTPException(
+                status_code=400,
+                detail="No selectable text found in PDF. Scanned image PDFs are not supported.",
+            )
+        return pages
+    raise HTTPException(status_code=400, detail="Only .txt and .pdf files are supported.")
+
+
+async def fetch_embeddings(texts: list[str]) -> tuple[list[list[float]] | None, str | None]:
+    """Fetch 384d embeddings from HuggingFace in batches. Returns (embeddings, warning)."""
+    hf_token = os.getenv("HF_TOKEN")
+    if not hf_token:
+        return None, "HF_TOKEN not set — running in Sparse TF-IDF mode."
+
+    headers = {"Authorization": f"Bearer {hf_token}"}
+    all_vectors: list[list[float]] = []
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        for i in range(0, len(texts), EMBED_BATCH_SIZE):
+            batch = texts[i : i + EMBED_BATCH_SIZE]
+            resp = await client.post(HF_EMBED_URL, headers=headers, json={"inputs": batch})
+            if resp.status_code != 200:
+                return None, f"Embedding API unavailable ({resp.status_code}) — using Sparse mode."
+            data = resp.json()
+            if not isinstance(data, list) or not data:
+                return None, "Unexpected embedding API response — using Sparse mode."
+            # Handle single-item 1D vector vs batch 2D list
+            if isinstance(data[0], (int, float)):
+                all_vectors.append([round(float(x), 5) for x in data])
+            else:
+                for vec in data:
+                    all_vectors.append([round(float(x), 5) for x in vec])
+            if i + EMBED_BATCH_SIZE < len(texts):
+                await asyncio.sleep(0.05)
+
+    return all_vectors, None
+
+
+async def build_book_payload(title: str, pages: list[tuple[int | None, str]]) -> dict[str, Any]:
+    chunks = chunk_pages(pages)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="Could not extract enough text from this book.")
+
+    total_words = sum(len(text.split()) for _, text in pages)
+    vectors, warning = await fetch_embeddings([c["text"] for c in chunks])
+
+    for idx, chunk in enumerate(chunks):
+        chunk["embedding"] = vectors[idx] if vectors else None
+
+    return {
+        "id": str(uuid.uuid4()),
+        "title": title,
+        "total_words": total_words,
+        "chunk_count": len(chunks),
+        "truncated": len(chunks) >= MAX_CHUNKS,
+        "dense_ready": vectors is not None,
+        "warning": warning,
+        "chunks": chunks,
+    }
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "dense_configured": bool(os.getenv("HF_TOKEN")),
+    }
+
+
+@app.post("/api/ingest")
+async def ingest_file(file: UploadFile = File(...)):
+    filename = file.filename or "untitled.txt"
+    content = await file.read()
+    if len(content) > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 4 MB).")
+
+    pages = extract_pages(filename, content)
+    title = re.sub(r"\.(txt|pdf)$", "", filename, flags=re.IGNORECASE).strip() or "Untitled Book"
+    return await build_book_payload(title, pages)
+
+
+@app.post("/api/ingest-text")
+async def ingest_text(req: IngestTextRequest):
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Book text cannot be empty.")
+    return await build_book_payload(req.title.strip() or "Sample Book", [(None, req.text)])
+
+
+@app.post("/api/embed")
+async def embed_query(req: EmbedRequest):
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
     tokens = tokenize_and_stem(query)
-    num_docs = len(TITLES)
-    if not tokens:
-        return [(i, 0.0) for i in range(num_docs)]
-
-    q_weights = {w: 1.0 + math.log10(c) for w, c in Counter(tokens).items()}
-    q_norm = math.sqrt(sum(w * w for w in q_weights.values()))
-    if q_norm == 0.0:
-        return [(i, 0.0) for i in range(num_docs)]
-
-    scores = [0.0] * num_docs
-    for word, qw in q_weights.items():
-        for doc_id, dw in TFIDF.get(word, {}).items():
-            scores[doc_id] += qw * dw
-
-    for i in range(num_docs):
-        if scores[i] > 0.0 and DOC_LENGTHS[i] > 0.0:
-            scores[i] /= q_norm * DOC_LENGTHS[i]
-
-    return sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
+    vectors, warning = await fetch_embeddings([query])
+    return {
+        "query": query,
+        "tokens": tokens,
+        "embedding": vectors[0] if vectors else None,
+        "dense_ready": vectors is not None,
+        "warning": warning,
+    }
 
 
-async def get_query_embedding(query: str) -> np.ndarray:
-    clean_q = query.strip().lower()
-    if clean_q in PRESET_QUERIES:
-        return PRESET_QUERIES[clean_q]
-
+@app.post("/api/answer")
+async def generate_answer(req: AnswerRequest):
     hf_token = os.getenv("HF_TOKEN")
     if not hf_token:
         raise HTTPException(
             status_code=400,
-            detail="HF_TOKEN is not configured for custom queries. Try one of the preset queries.",
+            detail="HF_TOKEN is not configured on the server for LLM answer generation.",
         )
+    if not req.contexts:
+        raise HTTPException(status_code=400, detail="No retrieved chunks provided.")
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(
-            HF_MODEL_URL,
-            headers={"Authorization": f"Bearer {hf_token}"},
-            json={"inputs": query},
-        )
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Embedding API error: {resp.text}")
-        return np.asarray(resp.json(), dtype=np.float32).squeeze()
-
-
-def dense_search(q_emb: np.ndarray) -> list[tuple[int, float]]:
-    q_norm = float(np.linalg.norm(q_emb))
-    if q_norm == 0.0:
-        return [(i, 0.0) for i in range(len(TITLES))]
-
-    dots = DOC_EMBEDDINGS @ q_emb
-    sims = np.divide(dots, DOC_NORMS * q_norm, out=np.zeros_like(dots), where=(DOC_NORMS > 0))
-    ranked_idx = np.argsort(sims)[::-1]
-    return [(int(idx), float(sims[idx])) for idx in ranked_idx]
-
-
-def rrf_fusion(*rankings: list[tuple[int, float]], k: int = RRF_K) -> list[tuple[int, float]]:
-    rrf_scores: dict[int, float] = defaultdict(float)
-    for ranking in rankings:
-        for rank, (doc_id, _) in enumerate(ranking, start=1):
-            rrf_scores[doc_id] += 1.0 / (k + rank)
-    return sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
-
-
-def format_hits(ranked: list[tuple[int, float]], k: int) -> list[dict]:
-    return [
+    context_block = "\n\n".join(
+        f"[{i}] ({c.book_title}, Chunk #{c.chunk_index}"
+        + (f", p.{c.page}" if c.page else "")
+        + f")\n{c.text}"
+        for i, c in enumerate(req.contexts, start=1)
+    )
+    messages = [
         {
-            "doc_id": doc_id,
-            "title": TITLES[doc_id],
-            "score": round(score, 4),
-            "snippet": SNIPPETS[doc_id],
-        }
-        for doc_id, score in ranked[:k]
+            "role": "system",
+            "content": (
+                "You are a concise literary RAG assistant. Answer the user's question using ONLY "
+                "the provided book passages. Cite sources inline like [1], [2]. "
+                "If the passages do not contain the answer, say so clearly."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Question: {req.query}\n\nPassages:\n{context_block}",
+        },
     ]
 
-
-@app.get("/api/presets")
-def list_presets():
-    return {"presets": PRESET_LABELS}
-
-
-@app.post("/api/search")
-async def search(req: SearchRequest):
-    if not req.query.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty")
-
-    sparse_ranked = sparse_search(req.query)
-    q_emb = await get_query_embedding(req.query)
-    dense_ranked = dense_search(q_emb)
-    hybrid_ranked = rrf_fusion(sparse_ranked, dense_ranked)
-
-    return {
-        "query": req.query,
-        "sparse": format_hits(sparse_ranked, req.top_k),
-        "dense": format_hits(dense_ranked, req.top_k),
-        "hybrid": format_hits(hybrid_ranked, req.top_k),
-    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            HF_CHAT_URL,
+            headers={"Authorization": f"Bearer {hf_token}"},
+            json={
+                "model": HF_CHAT_MODEL,
+                "messages": messages,
+                "max_tokens": 350,
+                "temperature": 0.2,
+            },
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"LLM API error ({resp.status_code}).")
+        payload = resp.json()
+        answer = payload["choices"][0]["message"]["content"].strip()
+        return {"answer": answer, "model": HF_CHAT_MODEL}
