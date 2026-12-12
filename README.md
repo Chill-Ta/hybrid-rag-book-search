@@ -134,7 +134,7 @@ hybrid-rag-search/
 | **Backend** | FastAPI, Pydantic v2, HTTPX (async), PyPDF, Pure-Python Porter Stemmer |
 | **AI / Embeddings** | Google AI Studio (`gemini-embedding-001` 384d, `gemini-3.5-flash-lite`) + OpenAI-compatible LLM support |
 | **Storage** | Browser `IndexedDB` (books & embeddings), `sessionStorage` (optional BYOK API key) |
-| **Deployment** | Vercel (Static Frontend + Python Serverless Functions) |
+| **Deployment** | Cloud / Serverless Hosting (Next.js Frontend + Python ASGI API) |
 
 ---
 
@@ -174,12 +174,14 @@ npx vercel dev
 
 ---
 
-## Deploy to Vercel
+## Deployment
 
-1. Push this repository to GitHub.
-2. Import the repository at [vercel.com/new](https://vercel.com/new).
-3. Add `GEMINI_API_KEY` in **Settings → Environment Variables**.
-4. Click **Deploy** — `/api/*` automatically routes to `api/index.py` via `vercel.json`.
+This project can be deployed to any cloud or serverless platform that supports Next.js and Python (FastAPI/ASGI):
+
+1. Push the repository to your Git provider (e.g., GitHub).
+2. Configure the hosting platform to build the Next.js frontend (`npm run build`) and serve `api/index.py` under `/api/*`.
+3. Set `GEMINI_API_KEY` (and optional `LLM_MODEL` / `LLM_BASE_URL`) in your platform's **Environment Variables**.
+4. Deploy and verify `/api/health` returns `"status": "ok"`.
 
 ---
 
