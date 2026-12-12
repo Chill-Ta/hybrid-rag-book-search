@@ -1,57 +1,165 @@
 # Hybrid RAG Book Search
 
-Upload any English book (`.txt` or `.pdf`) and run **chunk-level Hybrid RAG** comparing **Sparse Retrieval (Porter Stemmer + Sublinear TF-IDF)**, **Dense Semantic Retrieval (`all-MiniLM-L6-v2` 384d Cosine Similarity)**, and **Reciprocal Rank Fusion (RRF, $k=60$)** — plus optional grounded LLM answer generation with inline citations.
+A **Zero-Database Hybrid Retrieval-Augmented Generation (RAG)** web application that lets users upload any English book (`.txt` or `.pdf`) and compare **Sparse Lexical Matching**, **Dense Semantic Search**, and **Reciprocal Rank Fusion (RRF)** side-by-side — with grounded LLM answer generation and inline source citations.
 
-Designed for **Zero-Database Serverless Deployment** on Vercel:
-- **Stateless FastAPI backend** (`api/index.py`) handles `.txt`/`.pdf` parsing (`pypdf`), overlapping word chunking, Porter stemming (`api/porter_stemmer.py`), batched HuggingFace embeddings, and grounded RAG answer generation.
-- **Browser IndexedDB persistence** (`lib/storage.ts`) stores indexed books and chunk embeddings locally in the user's browser across reloads.
-- **Client-side Hybrid Retrieval Engine** (`lib/retrieval.ts`) executes Sublinear TF-IDF, 384d Cosine Similarity, and RRF in milliseconds with zero database cost.
-- **Built-in Demo Book** (*Alice's Adventures in Wonderland* excerpt) for one-click testing.
+Built for **serverless deployment on Vercel** (Next.js 16 + FastAPI Python Runtime) with browser-side `IndexedDB` persistence and sub-millisecond client-side retrieval.
+
+---
+
+## Key Features
+
+- **Upload Any English Book (`.txt` / `.pdf`)** — Parses plain text and multi-page PDFs (via `pypdf`, preserving page numbers) into overlapping passages (`180` words per chunk, `35`-word overlap).
+- **One-Click Demo Mode** — Includes a built-in excerpt of *Alice's Adventures in Wonderland* with suggested queries so visitors can test immediately without uploading a file.
+- **3-Column Retrieval Comparison** — Inspect top-5 passages and scores simultaneously across:
+  1. **Sparse Retrieval**: Pure-Python Porter Stemmer + Cosine-Normalized Sublinear TF-IDF.
+  2. **Dense Retrieval**: 384-dimensional semantic embeddings (`gemini-embedding-001`) + Cosine Similarity.
+  3. **Hybrid Fusion (RRF)**: Reciprocal Rank Fusion (`k = 60`) combining lexical precision with semantic recall.
+- **Grounded RAG Answer Generation** — Synthesizes concise answers strictly from the top-5 RRF passages with inline `[1]`, `[2]` citations using `gemini-3.5-flash-lite` by default.
+- **Bring Your Own LLM Key (Provider-Agnostic)** — Supports Google AI Studio (`AIza...`) out of the box for both embeddings and RAG answers, or any OpenAI-compatible `/chat/completions` provider (OpenAI, Groq, OpenRouter, DeepSeek, Hugging Face, Ollama) with automatic prefix detection and `sessionStorage`-only key handling.
+- **Zero-Database Serverless Persistence** — Indexed books, stemmed tokens, and 384d embeddings are stored in the browser's `IndexedDB`, surviving page reloads with zero database cost and automatic dense-embedding backfill when an API key is added later.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    U[User Browser<br/>Next.js 16 + Tailwind CSS] -->|"POST /api/ingest (.txt/.pdf)"| API[FastAPI Serverless<br/>api/index.py]
+    API -->|"Chunking + Porter Stemmer"| API
+    API -->|"Batch Embed (384d)"| GEM[Google AI Studio<br/>gemini-embedding-001]
+    API -->|"Chunks + Tokens + 384d Vectors"| IDB[(Browser IndexedDB<br/>lib/storage.ts)]
+
+    U -->|"POST /api/embed (query)"| API
+    API -->|"Stemmed Tokens + Query Vector"| RET[Client Retrieval Engine<br/>lib/retrieval.ts]
+    IDB --> RET
+    RET -->|"Sparse TF-IDF + Dense Cosine + RRF"| U
+
+    U -->|"POST /api/answer (Top-5 RRF)"| API
+    API -->|"OpenAI-Compatible Chat API"| LLM[LLM Provider<br/>gemini-3.5-flash-lite / Custom]
+    LLM -->|"Cited RAG Answer"| U
+```
+
+---
+
+## Retrieval Pipeline & Scoring
+
+1. **Text Ingestion & Chunking (`api/index.py`)**
+   - Extracts text from `.txt` or `.pdf` (up to `4 MB`, capped at `180` chunks per book to stay well within Vercel serverless payload and timeout budgets).
+   - Splits into `180`-word sliding windows with `35`-word overlap (`step = 145` words).
+   - Tokenizes and stems each chunk with a zero-dependency pure-Python Porter Stemmer (`api/porter_stemmer.py`).
+
+2. **Sparse Retrieval — Sublinear TF-IDF (`lib/retrieval.ts`)**
+   - Term frequency weight: $\text{tf}_{t,d} = 1 + \log_{10}(\text{count}(t, d))$
+   - Smoothed inverse document frequency: $\text{idf}_t = \log_{10}\!\left(\frac{N + 1}{\text{df}_t + 1}\right) + 1$
+   - Document and query vectors are $L_2$-normalized and scored via cosine similarity.
+
+3. **Dense Retrieval — 384d Semantic Embeddings (`api/index.py`, `lib/retrieval.ts`)**
+   - Chunks are embedded in batches of `50` via `gemini-embedding-001` with `outputDimensionality: 384` (Matryoshka truncation for compact browser storage).
+   - Ranked by cosine similarity against the query embedding. Falls back gracefully to Sparse-only mode if no API key is configured.
+
+4. **Hybrid Fusion — Reciprocal Rank Fusion (`lib/retrieval.ts`)**
+   - Combines sparse and dense rankings without requiring score calibration:
+     $$\text{RRF}(d) = \frac{1}{k + \text{rank}_{\text{sparse}}(d)} + \frac{1}{k + \text{rank}_{\text{dense}}(d)}, \quad k = 60$$
+
+---
+
+## API Endpoints
+
+All `/api/*` routes are rewritten to `api/index.py` via `vercel.json`.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health` | Returns server status, active embedding/LLM model names, and whether server-side keys are configured. |
+| `POST` | `/api/ingest` | Accepts multipart `.txt` or `.pdf` upload (`X-Gemini-Key` optional header); returns chunks, stemmed tokens, and 384d embeddings. |
+| `POST` | `/api/ingest-text` | Ingests raw text JSON (`{ title, text }`); used by the one-click Demo Book loader. |
+| `POST` | `/api/embed` | Returns Porter-stemmed query tokens and 384d query embedding. |
+| `POST` | `/api/embed-chunks` | Backfills 384d embeddings for previously Sparse-indexed books once an API key becomes available. |
+| `POST` | `/api/answer` | Generates a grounded RAG answer with inline `[1]`, `[2]` citations from the top-5 RRF chunks via any OpenAI-compatible LLM endpoint. |
+
+---
 
 ## Project Structure
 
 ```text
 hybrid-rag-search/
 ├── api/
-│   ├── index.py             # FastAPI backend (Vercel Python Runtime)
+│   ├── index.py             # Stateless FastAPI backend (Vercel Python Runtime)
 │   └── porter_stemmer.py    # Pure-Python Porter Stemmer (zero dependencies)
 ├── app/
-│   ├── globals.css
-│   ├── layout.tsx
-│   └── page.tsx             # Next.js + Tailwind CSS UI
+│   ├── globals.css          # Tailwind CSS v4 entry
+│   ├── layout.tsx           # Root layout & metadata
+│   └── page.tsx             # Interactive Upload, Library, Hybrid Search & RAG UI
 ├── lib/
-│   ├── retrieval.ts         # Sparse TF-IDF, Dense Cosine, and RRF engine
-│   ├── sample-books.ts      # Built-in demo book for instant testing
-│   ├── storage.ts           # IndexedDB persistence layer
+│   ├── retrieval.ts         # Client-side Sparse TF-IDF, Dense Cosine, and RRF engine
+│   ├── sample-books.ts      # Built-in demo book excerpt & suggested queries
+│   ├── storage.ts           # Browser IndexedDB persistence wrapper
 │   └── types.ts             # Shared TypeScript interfaces
-├── requirements.txt         # Python dependencies for Vercel
-└── vercel.json              # Route /api/* to FastAPI
+├── requirements.txt         # Minimal Python deps (fastapi, httpx, pydantic, pypdf, python-multipart)
+├── vercel.json              # Route /api/* -> /api/index
+└── package.json             # Next.js 16 + React 19 + Tailwind CSS 4
 ```
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | Next.js 16 (App Router, Turbopack), React 19, TypeScript 5, Tailwind CSS 4 |
+| **Backend** | FastAPI, Pydantic v2, HTTPX (async), PyPDF, Pure-Python Porter Stemmer |
+| **AI / Embeddings** | Google AI Studio (`gemini-embedding-001` 384d, `gemini-3.5-flash-lite`) + OpenAI-compatible LLM support |
+| **Storage** | Browser `IndexedDB` (books & embeddings), `sessionStorage` (optional BYOK API key) |
+| **Deployment** | Vercel (Static Frontend + Python Serverless Functions) |
+
+---
 
 ## Environment Variables
 
-Set in `.env.local` (for local dev) or Vercel Project Settings:
+Configure in `.env.local` (local dev) or **Vercel → Project Settings → Environment Variables**:
 
-- `GEMINI_API_KEY` *(optional for Sparse-only; required for Dense 384d embeddings & Gemini RAG answers)* — Google AI Studio API key (`AIza...`).
-- `GEMINI_EMBED_MODEL` *(optional)* — Defaults to `gemini-embedding-001` (384d).
-- `LLM_MODEL` *(optional)* — Defaults to `gemini-3.5-flash-lite`.
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `GEMINI_API_KEY` | Optional* | — | Google AI Studio API key (`AIza...`). Enables Dense 384d embeddings and Gemini RAG answers for all visitors. |
+| `GEMINI_EMBED_MODEL` | Optional | `gemini-embedding-001` | Gemini embedding model name. |
+| `LLM_MODEL` | Optional | `gemini-3.5-flash-lite` | Default LLM model name for `/api/answer`. |
+| `LLM_BASE_URL` | Optional | `https://generativelanguage.googleapis.com/v1beta/openai` | Default OpenAI-compatible chat completions base URL. |
+| `LLM_API_KEY` | Optional | — | Fallback server-side LLM API key if not using `GEMINI_API_KEY`. |
+
+*\*Without `GEMINI_API_KEY`, the app still runs in **Sparse TF-IDF mode**, and users can optionally supply their own API key in the UI's **API Key Settings** panel.*
+
+---
 
 ## Local Development
 
 ```bash
-# Install frontend dependencies
+# 1. Install frontend dependencies
 npm install
 
-# Install Python dependencies
+# 2. Install Python dependencies
 pip install -r requirements.txt
 
-# Run Next.js dev server
-npm run dev
+# 3. Create .env.local (optional, for Dense embeddings & RAG answers)
+echo "GEMINI_API_KEY=AIza..." > .env.local
+
+# 4. Run both Next.js and FastAPI together via Vercel CLI
+npx vercel dev
 ```
+
+*(Alternatively, run `npm run dev` for the frontend alone, and `uvicorn api.index:app --reload --port 8000` for the FastAPI backend.)*
+
+---
 
 ## Deploy to Vercel
 
 1. Push this repository to GitHub.
-2. Import the repository on [Vercel](https://vercel.com/new).
+2. Import the repository at [vercel.com/new](https://vercel.com/new).
 3. Add `GEMINI_API_KEY` in **Settings → Environment Variables**.
-4. Deploy — `/api/*` automatically routes to `api/index.py` via `vercel.json`.
+4. Click **Deploy** — `/api/*` automatically routes to `api/index.py` via `vercel.json`.
+
+---
+
+## Engineering Trade-offs & Limitations
+
+- **Why Client-Side Retrieval + `IndexedDB`?** Vercel Serverless Functions are stateless with an ephemeral filesystem and a ~4.5 MB request body limit. Moving chunk storage to `IndexedDB` and vector/TF-IDF scoring to TypeScript eliminates database costs, prevents cold-start state loss, and keeps search latency under a few milliseconds.
+- **Chunk & File Limits**: Uploads are capped at `4 MB` and `180` chunks per book to avoid serverless timeouts when batch-embedding long novels. Scanned image-only PDFs (without embedded text) are rejected with a clear error message.
+- **No `numpy` on Vercel**: Keeping vector similarity in TypeScript removes `numpy` from `requirements.txt`, significantly shrinking the Python serverless bundle and cold-start time.

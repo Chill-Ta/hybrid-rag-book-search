@@ -470,7 +470,7 @@ export default function HomePage() {
                     Optional API Key Settings (Google AI Studio or Any OpenAI-Compatible LLM)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Paste a Google AI Studio key (AIza...) for both Dense 384d Embeddings & Gemini RAG, or enter any OpenAI-compatible Base URL & Model. Stored only in sessionStorage.
+                    You can use your own API key to switch to any other LLM model (with an optional custom Base URL &amp; Model Name). Stored only in browser sessionStorage.
                   </p>
                 </div>
                 <button
@@ -492,7 +492,7 @@ export default function HomePage() {
                       type={showKeyText ? "text" : "password"}
                       value={llmApiKey}
                       onChange={(e) => updateLlmKey(e.target.value)}
-                      placeholder="AIza... / sk-... / gsk_..."
+                      placeholder="Enter your API key"
                       autoComplete="off"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                     />
