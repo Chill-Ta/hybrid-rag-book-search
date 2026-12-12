@@ -389,6 +389,11 @@ export default function HomePage() {
             <span className="font-medium text-emerald-700">Reciprocal Rank Fusion</span>{" "}
             with zero-database browser persistence.
           </p>
+          <p className="mx-auto mt-1.5 max-w-2xl text-xs text-slate-500">
+            You can also use your own API key in{" "}
+            <span className="font-medium text-slate-700">API Key Settings</span> to switch to any
+            other OpenAI-compatible LLM model.
+          </p>
 
           {/* Active Model Stack Pills */}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px]">
@@ -529,7 +534,7 @@ export default function HomePage() {
                     type="text"
                     value={llmModel}
                     onChange={(e) => updateModel(e.target.value)}
-                    placeholder="gemini-3.5-flash-lite (or custom model)"
+                    placeholder="Enter model name"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                   />
                 </div>
