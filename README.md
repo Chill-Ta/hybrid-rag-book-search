@@ -9,7 +9,7 @@ Built for **serverless deployment on Vercel** (Next.js 16 + FastAPI Python Runti
 ## Key Features
 
 - **Upload Any English Book (`.txt` / `.pdf`)** — Parses plain text and multi-page PDFs (via `pypdf`, preserving page numbers) into overlapping passages (`180` words per chunk, `35`-word overlap).
-- **One-Click Demo Mode** — Includes a built-in excerpt of *Alice's Adventures in Wonderland* with suggested queries so visitors can test immediately without uploading a file.
+- **Demo Mode** — Includes a built-in excerpt of *Alice's Adventures in Wonderland* with suggested queries so visitors can test immediately without uploading a file.
 - **3-Column Retrieval Comparison** — Inspect top-5 passages and scores simultaneously across:
   1. **Sparse Retrieval**: Pure-Python Porter Stemmer + Cosine-Normalized Sublinear TF-IDF.
   2. **Dense Retrieval**: 384-dimensional semantic embeddings (`gemini-embedding-001`) + Cosine Similarity.
@@ -49,17 +49,42 @@ flowchart LR
    - Tokenizes and stems each chunk with a zero-dependency pure-Python Porter Stemmer (`api/porter_stemmer.py`).
 
 2. **Sparse Retrieval — Sublinear TF-IDF (`lib/retrieval.ts`)**
-   - Term frequency weight: $\text{tf}_{t,d} = 1 + \log_{10}(\text{count}(t, d))$
-   - Smoothed inverse document frequency: $\text{idf}_t = \log_{10}\!\left(\frac{N + 1}{\text{df}_t + 1}\right) + 1$
-   - Document and query vectors are $L_2$-normalized and scored via cosine similarity.
+   - Sublinear term frequency weight:
+
+     $$
+     \text{tf}(t, d) = 1 + \log_{10}(\text{count}(t, d))
+     $$
+
+   - Smoothed inverse document frequency:
+
+     $$
+     \text{idf}(t) = \log_{10}\left(\frac{N + 1}{\text{df}_t + 1}\right) + 1
+     $$
+
+   - Term weight and L2-normalized cosine similarity score:
+
+     $$
+     w_{t, d} = \text{tf}(t, d) \times \text{idf}(t)
+     $$
+
+     $$
+     \text{Score}_{\text{sparse}}(q, d) = \frac{\sum_{t \in q \cap d} w_{t, q} \cdot w_{t, d}}{\|\mathbf{w}_q\|_2 \cdot \|\mathbf{w}_d\|_2}
+     $$
 
 3. **Dense Retrieval — 384d Semantic Embeddings (`api/index.py`, `lib/retrieval.ts`)**
    - Chunks are embedded in batches of `50` via `gemini-embedding-001` with `outputDimensionality: 384` (Matryoshka truncation for compact browser storage).
-   - Ranked by cosine similarity against the query embedding. Falls back gracefully to Sparse-only mode if no API key is configured.
+   - Ranked by cosine similarity against the query embedding (falls back gracefully to Sparse-only mode if no API key is configured):
+
+     $$
+     \text{Score}_{\text{dense}}(q, d) = \frac{\mathbf{e}_q \cdot \mathbf{e}_d}{\|\mathbf{e}_q\|_2 \cdot \|\mathbf{e}_d\|_2}
+     $$
 
 4. **Hybrid Fusion — Reciprocal Rank Fusion (`lib/retrieval.ts`)**
-   - Combines sparse and dense rankings without requiring score calibration:
-     $$\text{RRF}(d) = \frac{1}{k + \text{rank}_{\text{sparse}}(d)} + \frac{1}{k + \text{rank}_{\text{dense}}(d)}, \quad k = 60$$
+   - Combines sparse and dense rankings (1-based ranks) without requiring score calibration:
+
+     $$
+     \text{RRF}(d) = \frac{1}{k + \text{rank}_{\text{sparse}}(d)} + \frac{1}{k + \text{rank}_{\text{dense}}(d)}, \quad k = 60
+     $$
 
 ---
 
