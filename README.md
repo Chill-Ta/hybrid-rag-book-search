@@ -51,40 +51,40 @@ flowchart LR
 2. **Sparse Search — Sublinear TF-IDF (`lib/retrieval.ts`)**
    - Term frequency weight:
 
-     $$
+     ```math
      \text{tf}(t, d) = 1 + \log_{10}(\text{count}(t, d))
-     $$
+     ```
 
    - Smoothed inverse document frequency:
 
-     $$
+     ```math
      \text{idf}(t) = \log_{10}\left(\frac{N + 1}{\text{df}_t + 1}\right) + 1
-     $$
+     ```
 
    - Term weight and cosine similarity score:
 
-     $$
+     ```math
      w_{t, d} = \text{tf}(t, d) \times \text{idf}(t)
-     $$
+     ```
 
-     $$
+     ```math
      \text{Score}_{\text{sparse}}(q, d) = \frac{\sum_{t \in q \cap d} w_{t, q} \cdot w_{t, d}}{\|\mathbf{w}_q\|_2 \cdot \|\mathbf{w}_d\|_2}
-     $$
+     ```
 
 3. **Dense Search — 384d Embeddings (`api/index.py`, `lib/retrieval.ts`)**
    - Embeds chunks in batches of `50` using `gemini-embedding-001` (`outputDimensionality: 384`).
    - Scores passages by cosine similarity (falls back to Sparse-only mode if no API key is set):
 
-     $$
+     ```math
      \text{Score}_{\text{dense}}(q, d) = \frac{\mathbf{e}_q \cdot \mathbf{e}_d}{\|\mathbf{e}_q\|_2 \cdot \|\mathbf{e}_d\|_2}
-     $$
+     ```
 
 4. **Hybrid Fusion — Reciprocal Rank Fusion (`lib/retrieval.ts`)**
    - Merges Sparse and Dense rankings (1-based ranks) without needing to rescale scores:
 
-     $$
+     ```math
      \text{RRF}(d) = \frac{1}{k + \text{rank}_{\text{sparse}}(d)} + \frac{1}{k + \text{rank}_{\text{dense}}(d)}, \quad k = 60
-     $$
+     ```
 
 ---
 
