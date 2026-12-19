@@ -152,7 +152,7 @@ Set these in `.env.local` (for local development) or in your hosting provider's 
 
 ---
 
-## Local Development
+## Quick Start
 
 ```bash
 # 1. Install frontend packages
@@ -168,17 +168,6 @@ echo "GEMINI_API_KEY=AIza..." > .env.local
 npm run dev
 uvicorn api.index:app --reload --port 8000
 ```
-
----
-
-## Deployment
-
-Deploy to any cloud or serverless platform that supports Next.js and Python (FastAPI/ASGI):
-
-1. Push this repository to your Git provider (e.g., GitHub).
-2. Build the Next.js frontend (`npm run build`) and route `/api/*` to `api/index.py`.
-3. Add `GEMINI_API_KEY` (and optional `LLM_MODEL` / `LLM_BASE_URL`) in your platform's **Environment Variables**.
-4. Deploy and check that `/api/health` returns `"status": "ok"`.
 
 ---
 
